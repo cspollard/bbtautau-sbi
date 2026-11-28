@@ -322,6 +322,7 @@ def main() -> None:
             feature_stats=feature_stats,
             cfg=cfg,
             device=device,
+            train_agg_sampler=aggregates.get("_train_agg_sampler") if aggregates is not None else None,
         )
         print(f"Stage 3 finished in {time.time() - t_s3:.1f}s")
     elif args.stage == "eval":

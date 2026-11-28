@@ -588,99 +588,23 @@ class ProcessSampler:
         rng: np.random.Generator,
         fixed_thetas: np.ndarray | None = None,
         mc_bootstrap: bool = False,
+        device: torch.device | None = None,
+        batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
-        """Generate Stage 2/3 Poisson-sampled dataset-level mean embeddings T_bar and counts N.
-
-        Uses exact Poisson thinning per process: N_p ~ Poisson(Lambda_p(theta, psi)),
-        N = sum_p N_p ~ Poisson(Lambda_tot), and T_bar = (1/N) * sum_{p} sum_{r=1}^{N_p} e_{i_r},
-        accumulated in float64 to preserve precision over N ~ 16,500 events.
-
-        When mc_bootstrap=True, draws per-MC-event template multiplicities m_i ~ Poisson(1)
-        once per dataset (exact unbinned Barlow-Beeston MC-stat marginalization).
-        """
-        if fixed_thetas is not None:
-            thetas = np.asarray(fixed_thetas, dtype=np.float32)
-            n_datasets = int(thetas.shape[0])
-        else:
-            thetas = prior.sample(n_datasets, rng)
-
-        psi_sample = self.nuisance_model.sample_prior(n_datasets, rng)
-        embed_dim = int(next(iter(embeddings.values())).shape[1])
-
-        t_bars = np.zeros((n_datasets, embed_dim), dtype=np.float32)
-        counts = np.zeros(n_datasets, dtype=np.int64)
-        hh_counts = np.zeros(n_datasets, dtype=np.int64)
-
-        # Convert embeddings once to float64 for precise large-N summation
-        emb_f64 = {k: np.asarray(v, dtype=np.float64) for k, v in embeddings.items()}
-
-        # Precompute HH base CDFs? For each dataset we draw N_hh ~ Poisson(lambda_hh)
-        # Note: N_hh is small (0 to ~1500), while N_bkg ~ 16,400 is huge and uniform per process.
-        for j in range(n_datasets):
-            psi_j = psi_sample.slice(j) if psi_sample.values else None
-            sum_emb = np.zeros(embed_dim, dtype=np.float64)
-            n_tot = 0
-
-            for b in self.backgrounds:
-                mult_b = self.nuisance_model.process_rate_multiplier(b, psi_j)
-                pool_size = emb_f64[b].shape[0]
-                if mc_bootstrap:
-                    m_mc = rng.poisson(1.0, size=pool_size).astype(np.float64)
-                    w_eff = m_mc * self.split.processes[b].weights[:, 0] * mult_b
-                    lam_b = float(w_eff.sum())
-                    n_b = int(rng.poisson(max(lam_b, 0.0)))
-                    if n_b > 0 and lam_b > 0.0:
-                        mult = rng.multinomial(n_b, w_eff / lam_b).astype(np.float64)
-                        nz = mult > 0
-                        sum_emb += mult[nz] @ emb_f64[b][nz]
-                        n_tot += n_b
-                else:
-                    lam_b = self.bkg_yields[b] * mult_b
-                    n_b = int(rng.poisson(max(lam_b, 0.0)))
-                    if n_b > 0:
-                        idx = self._draw_process_indices(b, n_b, 1.0, rng)
-                        # bincount trick avoids huge gather when n_b > pool size
-                        mult = np.bincount(idx, minlength=pool_size).astype(np.float64)
-                        nz = mult > 0
-                        sum_emb += mult[nz] @ emb_f64[b][nz]
-                        n_tot += n_b
-
-            mu_j = float(thetas[j, 0])
-            kl_j = float(thetas[j, 1])
-            sig_pool_size = emb_f64[self.signal].shape[0]
-            if mc_bootstrap:
-                mult_s = self.nuisance_model.process_rate_multiplier(self.signal, psi_j)
-                m_mc = rng.poisson(1.0, size=sig_pool_size).astype(np.float64)
-                w_eff = m_mc * compute_hh_weights(self.hh_weights, mu_j, kl_j) * mult_s
-                lam_hh = float(w_eff.sum())
-                n_hh = int(rng.poisson(max(lam_hh, 0.0)))
-                hh_counts[j] = n_hh
-                if n_hh > 0 and lam_hh > 0.0:
-                    mult = rng.multinomial(n_hh, w_eff / lam_hh).astype(np.float64)
-                    nz = mult > 0
-                    sum_emb += mult[nz] @ emb_f64[self.signal][nz]
-                    n_tot += n_hh
-            else:
-                lam_hh = float(self.hh_expected_yield(mu_j, kl_j, psi_j))
-                n_hh = int(rng.poisson(max(lam_hh, 0.0)))
-                hh_counts[j] = n_hh
-                if n_hh > 0:
-                    idx_hh = self._draw_process_indices(self.signal, n_hh, kl_j, rng)
-                    mult = np.bincount(idx_hh, minlength=sig_pool_size).astype(np.float64)
-                    nz = mult > 0
-                    sum_emb += mult[nz] @ emb_f64[self.signal][nz]
-                    n_tot += n_hh
-
-            counts[j] = n_tot
-            if n_tot > 0:
-                t_bars[j] = (sum_emb / float(n_tot)).astype(np.float32)
-
-        return {
-            "theta": thetas.astype(np.float32),
-            "T_bar": t_bars,
-            "N": counts,
-            "N_hh": hh_counts,
-        }
+        """Vectorized Stage 2/3 dataset aggregate sampling over embeddings (no per-dataset loop)."""
+        agg_sampler = VectorizedAggregateSampler(
+            process_sampler=self,
+            embeddings=embeddings,
+            device=device or torch.device("cpu"),
+        )
+        return agg_sampler.sample_datasets(
+            prior=prior,
+            n_datasets=n_datasets,
+            rng=rng,
+            fixed_thetas=fixed_thetas,
+            mc_bootstrap=mc_bootstrap,
+            batch_size=batch_size,
+        )
 
     def sample_aggregated_datasets_with_shape(
         self,
@@ -692,92 +616,202 @@ class ProcessSampler:
         tes_sigma: float,
         fixed_thetas: np.ndarray | None = None,
         mc_bootstrap: bool = False,
+        device: torch.device | None = None,
+        batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
-        """Generate Stage 2/3 aggregates with continuous JES/TES shape & acceptance shifts.
+        """Vectorized Stage 2/3 dataset sampling with continuous JES/TES shape & acceptance shifts."""
+        agg_sampler = VectorizedAggregateSampler(
+            process_sampler=self,
+            shape_basis=shape_basis,
+            jes_sigma=jes_sigma,
+            tes_sigma=tes_sigma,
+            device=device or torch.device("cpu"),
+        )
+        return agg_sampler.sample_datasets(
+            prior=prior,
+            n_datasets=n_datasets,
+            rng=rng,
+            fixed_thetas=fixed_thetas,
+            mc_bootstrap=mc_bootstrap,
+            batch_size=batch_size,
+        )
 
-        `shape_basis[proc]` holds `emb_0`, `d_jes`, `d_tes` (each `(M_p, D)`) and
-        `pass_0`, `pass_jes_p`, `pass_jes_m`, `pass_tes_p`, `pass_tes_m` (`(M_p,)` bool),
-        computed at +/-1 sigma of JES and TES.
-        """
-        if fixed_thetas is not None:
-            thetas = np.asarray(fixed_thetas, dtype=np.float32)
-            n_datasets = int(thetas.shape[0])
-        else:
-            thetas = prior.sample(n_datasets, rng)
 
-        psi_sample = self.nuisance_model.sample_prior(n_datasets, rng)
-        first_proc = next(iter(shape_basis.values()))
-        embed_dim = int(first_proc["emb_0"].shape[1])
+class VectorizedAggregateSampler:
+    """GPU/CPU-vectorized sampler for Stage 2 caching and on-the-fly Stage 3 batches."""
 
-        t_bars = np.zeros((n_datasets, embed_dim), dtype=np.float32)
-        counts = np.zeros(n_datasets, dtype=np.int64)
-        hh_counts = np.zeros(n_datasets, dtype=np.int64)
+    def __init__(
+        self,
+        process_sampler: ProcessSampler,
+        embeddings: dict[str, np.ndarray] | None = None,
+        shape_basis: dict[str, dict[str, np.ndarray]] | None = None,
+        jes_sigma: float = 0.03,
+        tes_sigma: float = 0.03,
+        device: torch.device | None = None,
+    ) -> None:
+        if (embeddings is None) == (shape_basis is None):
+            raise ValueError("Provide exactly one of embeddings or shape_basis.")
+        self.ps = process_sampler
+        self.device = device or torch.device("cpu")
+        self.has_shape = shape_basis is not None
+        self.jes_sigma = max(float(jes_sigma), 1e-6)
+        self.tes_sigma = max(float(tes_sigma), 1e-6)
 
-        for j in range(n_datasets):
-            psi_j = psi_sample.slice(j)
-            d_jes_norm = (psi_j["jes_scale"] - 1.0) / max(jes_sigma, 1e-6)
-            d_tes_norm = (psi_j["tes_scale"] - 1.0) / max(tes_sigma, 1e-6)
-            sum_emb = np.zeros(embed_dim, dtype=np.float64)
-            n_tot = 0
+        self.bkg_w: dict[str, torch.Tensor] = {}
+        self.bkg_emb: dict[str, torch.Tensor] = {}
+        self.pass_basis: dict[str, tuple[torch.Tensor, ...]] = {}
 
-            def _acceptance_factor(sb: dict[str, np.ndarray]) -> np.ndarray:
-                # Smooth linear interpolation of mass-window pass probability around nominal
-                p_j = sb["pass_jes_p"] if d_jes_norm >= 0.0 else sb["pass_jes_m"]
-                p_t = sb["pass_tes_p"] if d_tes_norm >= 0.0 else sb["pass_tes_m"]
-                acc = sb["pass_0"] + abs(d_jes_norm) * (p_j - sb["pass_0"]) + abs(d_tes_norm) * (p_t - sb["pass_0"])
-                return np.clip(acc, 0.0, 1.0)
-
-            for b in self.backgrounds:
-                sb = shape_basis[b]
-                acc = _acceptance_factor(sb)
-                w_eff = self.split.processes[b].weights[:, 0] * acc * self.nuisance_model.process_rate_multiplier(b, psi_j)
-                if mc_bootstrap:
-                    w_eff = w_eff * rng.poisson(1.0, size=w_eff.shape[0])
-                lam_b = float(w_eff.sum())
-                n_b = int(rng.poisson(max(lam_b, 0.0)))
-                if n_b > 0 and lam_b > 0.0:
-                    mult = rng.multinomial(n_b, w_eff / lam_b).astype(np.float64)
-                    nz = mult > 0
-                    emb_shifted = (
-                        sb["emb_0"][nz]
-                        + d_jes_norm * sb["d_jes"][nz]
-                        + d_tes_norm * sb["d_tes"][nz]
-                    )
-                    sum_emb += mult[nz] @ emb_shifted
-                    n_tot += n_b
-
-            mu_j = float(thetas[j, 0])
-            kl_j = float(thetas[j, 1])
-            sb_s = shape_basis[self.signal]
-            acc_s = _acceptance_factor(sb_s)
-            w_eff_s = (
-                compute_hh_weights(self.hh_weights, mu_j, kl_j)
-                * acc_s
-                * self.nuisance_model.process_rate_multiplier(self.signal, psi_j)
-            )
-            if mc_bootstrap:
-                w_eff_s = w_eff_s * rng.poisson(1.0, size=w_eff_s.shape[0])
-            lam_hh = float(w_eff_s.sum())
-            n_hh = int(rng.poisson(max(lam_hh, 0.0)))
-            hh_counts[j] = n_hh
-            if n_hh > 0 and lam_hh > 0.0:
-                mult = rng.multinomial(n_hh, w_eff_s / lam_hh).astype(np.float64)
-                nz = mult > 0
-                emb_shifted = (
-                    sb_s["emb_0"][nz]
-                    + d_jes_norm * sb_s["d_jes"][nz]
-                    + d_tes_norm * sb_s["d_tes"][nz]
+        if self.has_shape:
+            assert shape_basis is not None
+            first = next(iter(shape_basis.values()))
+            self.embed_dim = int(first["emb_0"].shape[1])
+            for pname in list(self.ps.backgrounds) + [self.ps.signal]:
+                sb = shape_basis[pname]
+                e_cat = np.concatenate([sb["emb_0"], sb["d_jes"], sb["d_tes"]], axis=1).astype(np.float32)
+                t_e = torch.from_numpy(e_cat).to(self.device)
+                t_p = tuple(
+                    torch.from_numpy(sb[k].astype(np.float32)).to(self.device)
+                    for k in ("pass_0", "pass_jes_p", "pass_jes_m", "pass_tes_p", "pass_tes_m")
                 )
-                sum_emb += mult[nz] @ emb_shifted
-                n_tot += n_hh
+                self.pass_basis[pname] = t_p
+                if pname == self.ps.signal:
+                    self.sig_emb = t_e
+                else:
+                    self.bkg_emb[pname] = t_e
+                    self.bkg_w[pname] = torch.from_numpy(
+                        self.ps.split.processes[pname].weights[:, 0].astype(np.float32)
+                    ).to(self.device)
+        else:
+            assert embeddings is not None
+            self.embed_dim = int(next(iter(embeddings.values())).shape[1])
+            for b in self.ps.backgrounds:
+                self.bkg_emb[b] = torch.from_numpy(np.asarray(embeddings[b], dtype=np.float32)).to(self.device)
+                self.bkg_w[b] = torch.from_numpy(
+                    self.ps.split.processes[b].weights[:, 0].astype(np.float32)
+                ).to(self.device)
+            self.sig_emb = torch.from_numpy(np.asarray(embeddings[self.ps.signal], dtype=np.float32)).to(self.device)
 
-            counts[j] = n_tot
-            if n_tot > 0:
-                t_bars[j] = (sum_emb / float(n_tot)).astype(np.float32)
+        self.sig_hh_w = torch.from_numpy(self.ps.hh_weights.astype(np.float32)).to(self.device)
 
+    @torch.no_grad()
+    def sample_batch(
+        self,
+        batch_size: int,
+        prior: UniformPrior2D,
+        rng: np.random.Generator,
+        mc_bootstrap: bool = False,
+        fixed_thetas: np.ndarray | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample a batch of (theta, T_bar, N, N_hh) directly on self.device."""
+        if fixed_thetas is not None:
+            thetas_np = np.asarray(fixed_thetas, dtype=np.float32)
+            batch_size = int(thetas_np.shape[0])
+        else:
+            thetas_np = prior.sample(batch_size, rng).astype(np.float32)
+
+        psi_sample = self.ps.nuisance_model.sample_prior(batch_size, rng)
+        theta_t = torch.from_numpy(thetas_np).to(self.device)
+
+        if self.has_shape:
+            d_jes = torch.from_numpy(
+                ((psi_sample.values["jes_scale"] - 1.0) / self.jes_sigma).astype(np.float32)
+            ).to(self.device)
+            d_tes = torch.from_numpy(
+                ((psi_sample.values["tes_scale"] - 1.0) / self.tes_sigma).astype(np.float32)
+            ).to(self.device)
+            abs_j = d_jes.abs().unsqueeze(1)
+            abs_t = d_tes.abs().unsqueeze(1)
+            pos_j = (d_jes >= 0.0).unsqueeze(1)
+            pos_t = (d_tes >= 0.0).unsqueeze(1)
+
+            def _acc(pname: str) -> torch.Tensor:
+                p0, pjp, pjm, ptp, ptm = self.pass_basis[pname]
+                pj = torch.where(pos_j, pjp.unsqueeze(0), pjm.unsqueeze(0))
+                pt = torch.where(pos_t, ptp.unsqueeze(0), ptm.unsqueeze(0))
+                return (p0.unsqueeze(0) + abs_j * (pj - p0.unsqueeze(0)) + abs_t * (pt - p0.unsqueeze(0))).clamp(0.0, 1.0)
+
+        sum_emb = torch.zeros((batch_size, self.embed_dim), dtype=torch.float32, device=self.device)
+        n_tot = torch.zeros(batch_size, dtype=torch.long, device=self.device)
+
+        for b in self.ps.backgrounds:
+            if psi_sample.values:
+                mults_np = np.array(
+                    [self.ps.nuisance_model.process_rate_multiplier(b, psi_sample.slice(i)) for i in range(batch_size)],
+                    dtype=np.float32,
+                )
+            else:
+                mults_np = np.ones(batch_size, dtype=np.float32)
+            mult_t = torch.from_numpy(mults_np).to(self.device).unsqueeze(1)
+            rates = self.bkg_w[b].unsqueeze(0) * mult_t
+            if self.has_shape:
+                rates = rates * _acc(b)
+            if mc_bootstrap:
+                rates = rates * torch.poisson(torch.ones_like(rates))
+            k = torch.poisson(rates.clamp(min=0.0))
+            n_tot = n_tot + k.sum(dim=1).long()
+            proj = k @ self.bkg_emb[b]
+            if self.has_shape:
+                d = self.embed_dim
+                sum_emb = sum_emb + proj[:, :d] + d_jes.unsqueeze(1) * proj[:, d : 2 * d] + d_tes.unsqueeze(1) * proj[:, 2 * d :]
+            else:
+                sum_emb = sum_emb + proj
+
+        kl_np = thetas_np[:, 1].astype(np.float64)
+        c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kl_np)
+        c_mat = torch.from_numpy(np.stack([c_nom, c_kl0, c_kl2], axis=-1).astype(np.float32)).to(self.device)
+        mu_t = theta_t[:, 0].unsqueeze(1)
+        if psi_sample.values:
+            s_mult_np = np.array(
+                [self.ps.nuisance_model.process_rate_multiplier(self.ps.signal, psi_sample.slice(i)) for i in range(batch_size)],
+                dtype=np.float32,
+            )
+        else:
+            s_mult_np = np.ones(batch_size, dtype=np.float32)
+        s_mult_t = torch.from_numpy(s_mult_np).to(self.device).unsqueeze(1)
+        rates_s = mu_t * (c_mat @ self.sig_hh_w.T) * s_mult_t
+        if self.has_shape:
+            rates_s = rates_s * _acc(self.ps.signal)
+        if mc_bootstrap:
+            rates_s = rates_s * torch.poisson(torch.ones_like(rates_s))
+        k_s = torch.poisson(rates_s.clamp(min=0.0))
+        n_hh = k_s.sum(dim=1).long()
+        n_tot = n_tot + n_hh
+        proj_s = k_s @ self.sig_emb
+        if self.has_shape:
+            d = self.embed_dim
+            sum_emb = sum_emb + proj_s[:, :d] + d_jes.unsqueeze(1) * proj_s[:, d : 2 * d] + d_tes.unsqueeze(1) * proj_s[:, 2 * d :]
+        else:
+            sum_emb = sum_emb + proj_s
+
+        t_bar = sum_emb / n_tot.clamp(min=1).unsqueeze(-1).float()
+        return theta_t, t_bar, n_tot, n_hh
+
+    @torch.no_grad()
+    def sample_datasets(
+        self,
+        prior: UniformPrior2D,
+        n_datasets: int,
+        rng: np.random.Generator,
+        fixed_thetas: np.ndarray | None = None,
+        mc_bootstrap: bool = False,
+        batch_size: int = 256,
+    ) -> dict[str, np.ndarray]:
+        if fixed_thetas is not None:
+            n_datasets = int(len(fixed_thetas))
+        th_list, tb_list, n_list, nhh_list = [], [], [], []
+        for s in range(0, n_datasets, batch_size):
+            e = min(s + batch_size, n_datasets)
+            ft = fixed_thetas[s:e] if fixed_thetas is not None else None
+            th, tb, nt, nh = self.sample_batch(
+                e - s, prior, rng, mc_bootstrap=mc_bootstrap, fixed_thetas=ft
+            )
+            th_list.append(th.cpu().numpy())
+            tb_list.append(tb.cpu().numpy())
+            n_list.append(nt.cpu().numpy())
+            nhh_list.append(nh.cpu().numpy())
         return {
-            "theta": thetas.astype(np.float32),
-            "T_bar": t_bars,
-            "N": counts,
-            "N_hh": hh_counts,
+            "theta": np.concatenate(th_list, axis=0).astype(np.float32),
+            "T_bar": np.concatenate(tb_list, axis=0).astype(np.float32),
+            "N": np.concatenate(n_list, axis=0).astype(np.int64),
+            "N_hh": np.concatenate(nhh_list, axis=0).astype(np.int64),
         }

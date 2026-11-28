@@ -19,6 +19,7 @@ from .physics import (
     ProcessSampler,
     StatOnlyNuisanceModel,
     UniformPrior2D,
+    VectorizedAggregateSampler,
     apply_shape_nuisance_to_raw_jets,
 )
 
@@ -436,7 +437,16 @@ def run_stage2(
                 jes_sigma=cfg.nuisance.jes_sigma,
                 tes_sigma=cfg.nuisance.tes_sigma,
                 mc_bootstrap=(agg_key == "train" and tcfg.stage2_mc_bootstrap),
+                device=device,
             )
+            if agg_key == "train":
+                aggregates["_train_agg_sampler"] = VectorizedAggregateSampler(
+                    process_sampler=sampler,
+                    shape_basis=sb,
+                    jes_sigma=cfg.nuisance.jes_sigma,
+                    tes_sigma=cfg.nuisance.tes_sigma,
+                    device=device,
+                )
         else:
             agg = sampler.sample_aggregated_datasets(
                 embeddings=all_embeddings[pool_key],
@@ -444,7 +454,14 @@ def run_stage2(
                 n_datasets=n_sets,
                 rng=rng,
                 mc_bootstrap=(agg_key == "train" and tcfg.stage2_mc_bootstrap),
+                device=device,
             )
+            if agg_key == "train":
+                aggregates["_train_agg_sampler"] = VectorizedAggregateSampler(
+                    process_sampler=sampler,
+                    embeddings=all_embeddings[pool_key],
+                    device=device,
+                )
         aggregates[agg_key] = agg
         torch.save(agg, cache_dir / f"agg_{agg_key}.pt")
         print(
@@ -511,6 +528,7 @@ def train_stage3(
     feature_stats: FeatureStats,
     cfg: PairsConfig,
     device: torch.device,
+    train_agg_sampler: VectorizedAggregateSampler | None = None,
 ) -> dict[str, list[float]]:
     """Stage 3: Freeze t_omega and train dataset-wide conditional NF head on cached aggregates."""
     tcfg = cfg.train
@@ -546,8 +564,13 @@ def train_stage3(
     val_tbar = torch.from_numpy(agg_val["T_bar"]).float()
     val_counts = torch.from_numpy(agg_val["N"]).long()
 
+    use_on_the_fly = bool(tcfg.stage3_on_the_fly and train_agg_sampler is not None)
     n_train = int(train_theta.shape[0])
-    steps_per_epoch = max(1, math.ceil(n_train / tcfg.stage3_batch_size))
+    steps_per_epoch = (
+        int(tcfg.stage3_batches_per_epoch)
+        if use_on_the_fly
+        else max(1, math.ceil(n_train / tcfg.stage3_batch_size))
+    )
     total_steps = tcfg.stage3_epochs * steps_per_epoch
 
     optimizer = torch.optim.AdamW(
@@ -566,25 +589,44 @@ def train_stage3(
 
     for epoch in range(1, tcfg.stage3_epochs + 1):
         model.flow_head.train()
-        perm = torch.from_numpy(rng.permutation(n_train))
         running_loss = 0.0
         n_batches = 0
 
-        for start in range(0, n_train, tcfg.stage3_batch_size):
-            idx = perm[start : start + tcfg.stage3_batch_size]
-            th = train_theta[idx].to(device)
-            tb = train_tbar[idx].to(device)
-            nc = train_counts[idx].to(device)
+        if use_on_the_fly:
+            assert train_agg_sampler is not None
+            for _ in range(steps_per_epoch):
+                th, tb, nc, _ = train_agg_sampler.sample_batch(
+                    tcfg.stage3_batch_size,
+                    prior,
+                    rng,
+                    mc_bootstrap=tcfg.stage2_mc_bootstrap,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                loss = model.nll_from_aggregates(th, tb, nc).mean()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.flow_head.parameters(), max_norm=tcfg.stage3_grad_clip)
+                optimizer.step()
+                scheduler.step()
 
-            optimizer.zero_grad(set_to_none=True)
-            loss = model.nll_from_aggregates(th, tb, nc).mean()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.flow_head.parameters(), max_norm=tcfg.stage3_grad_clip)
-            optimizer.step()
-            scheduler.step()
+                running_loss += float(loss.item())
+                n_batches += 1
+        else:
+            perm = torch.from_numpy(rng.permutation(n_train))
+            for start in range(0, n_train, tcfg.stage3_batch_size):
+                idx = perm[start : start + tcfg.stage3_batch_size]
+                th = train_theta[idx].to(device)
+                tb = train_tbar[idx].to(device)
+                nc = train_counts[idx].to(device)
 
-            running_loss += float(loss.item())
-            n_batches += 1
+                optimizer.zero_grad(set_to_none=True)
+                loss = model.nll_from_aggregates(th, tb, nc).mean()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.flow_head.parameters(), max_norm=tcfg.stage3_grad_clip)
+                optimizer.step()
+                scheduler.step()
+
+                running_loss += float(loss.item())
+                n_batches += 1
 
         train_nll = running_loss / float(max(1, n_batches))
         val_nll = _eval_stage3_val(model, val_theta, val_tbar, val_counts, device=device)

@@ -130,6 +130,8 @@ class TrainConfig:
     # Stage 3: Finetuning conditional normalizing flow head on cached aggregates
     stage3_epochs: int = 80
     stage3_batch_size: int = 256
+    stage3_batches_per_epoch: int = 80
+    stage3_on_the_fly: bool = True
     stage3_lr: float = 4e-4
     stage3_weight_decay: float = 2e-2
     stage3_warmup_frac: float = 0.05
