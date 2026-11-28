@@ -82,7 +82,6 @@ class ModelConfig:
     jet_num_layers: int = 2
     event_hidden_dim: int = 128
     event_num_blocks: int = 2
-    dropout: float = 0.12
     flow_num_transforms: int = 4
     flow_hidden_dim: int = 64
     flow_num_blocks: int = 1

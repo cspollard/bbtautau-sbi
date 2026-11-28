@@ -421,16 +421,13 @@ class SingleEventNREOracle(nn.Module):
         d = cfg.embed_dim
         self.theta_net = nn.Sequential(
             nn.Linear(2, 64),
-            nn.LayerNorm(64),
             nn.SiLU(),
             nn.Linear(64, d),
         )
         self.head = nn.Sequential(
             nn.Linear(2 * d, 128),
-            nn.LayerNorm(128),
             nn.SiLU(),
-            ResidualMLPBlock(128, dropout=cfg.dropout),
-            nn.LayerNorm(128),
+            ResidualMLPBlock(128),
             nn.SiLU(),
             nn.Linear(128, 1),
         )

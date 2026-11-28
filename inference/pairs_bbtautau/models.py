@@ -12,17 +12,14 @@ from .config import ModelConfig
 
 
 class ResidualMLPBlock(nn.Module):
-    """Pre-norm residual MLP block without BatchNorm (LayerNorm + SiLU)."""
+    """Residual MLP block (SiLU)."""
 
-    def __init__(self, dim: int, dropout: float = 0.0) -> None:
+    def __init__(self, dim: int) -> None:
         super().__init__()
         self.net = nn.Sequential(
-            nn.LayerNorm(dim),
             nn.SiLU(),
             nn.Linear(dim, dim),
-            nn.LayerNorm(dim),
             nn.SiLU(),
-            nn.Dropout(dropout),
             nn.Linear(dim, dim),
         )
 
@@ -31,24 +28,20 @@ class ResidualMLPBlock(nn.Module):
 
 
 class SetTransformerJetBlock(nn.Module):
-    """Permutation-equivariant pre-norm Transformer block over jets within one event."""
+    """Permutation-equivariant Transformer block over jets within one event."""
 
-    def __init__(self, dim: int, num_heads: int, dropout: float = 0.05) -> None:
+    def __init__(self, dim: int, num_heads: int) -> None:
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim)
         self.attn = nn.MultiheadAttention(
             embed_dim=dim,
             num_heads=num_heads,
-            dropout=dropout,
+            dropout=0.0,
             batch_first=True,
         )
-        self.norm2 = nn.LayerNorm(dim)
         self.ffn = nn.Sequential(
             nn.Linear(dim, 2 * dim),
             nn.SiLU(),
-            nn.Dropout(dropout),
             nn.Linear(2 * dim, dim),
-            nn.Dropout(dropout),
         )
 
     def forward(self, x: torch.Tensor, jet_mask: torch.Tensor) -> torch.Tensor:
@@ -63,16 +56,15 @@ class SetTransformerJetBlock(nn.Module):
         safe_mask[:, 0] = safe_mask[:, 0] | (~jet_mask.any(dim=1))
 
         key_padding_mask = ~safe_mask
-        h = self.norm1(x)
         attn_out, _ = self.attn(
-            h,
-            h,
-            h,
+            x,
+            x,
+            x,
             key_padding_mask=key_padding_mask,
             need_weights=False,
         )
         x = x + attn_out
-        x = x + self.ffn(self.norm2(x))
+        x = x + self.ffn(x)
         return x * jet_mask.unsqueeze(-1).to(x.dtype)
 
 
@@ -95,12 +87,11 @@ class PerEventEmbedder(nn.Module):
         d_jet = cfg.jet_hidden_dim
         self.jet_in = nn.Sequential(
             nn.Linear(jet_feat_dim, d_jet),
-            nn.LayerNorm(d_jet),
             nn.SiLU(),
         )
         self.jet_blocks = nn.ModuleList(
             [
-                SetTransformerJetBlock(d_jet, cfg.jet_num_heads, cfg.dropout)
+                SetTransformerJetBlock(d_jet, cfg.jet_num_heads)
                 for _ in range(cfg.jet_num_layers)
             ]
         )
@@ -108,13 +99,11 @@ class PerEventEmbedder(nn.Module):
         d_evt = cfg.event_hidden_dim
         self.evt_in = nn.Sequential(
             nn.Linear(d_jet + evt_feat_dim, d_evt),
-            nn.LayerNorm(d_evt),
             nn.SiLU(),
         )
         self.evt_blocks = nn.ModuleList(
-            [ResidualMLPBlock(d_evt, dropout=cfg.dropout) for _ in range(cfg.event_num_blocks)]
+            [ResidualMLPBlock(d_evt) for _ in range(cfg.event_num_blocks)]
         )
-        self.evt_norm = nn.LayerNorm(d_evt)
         # Unconstrained linear output layer (no activation / no softmax)
         self.out_proj = nn.Linear(d_evt, cfg.embed_dim)
 
@@ -145,7 +134,7 @@ class PerEventEmbedder(nn.Module):
         x = self.evt_in(x)
         for block in self.evt_blocks:
             x = block(x)
-        x = F.silu(self.evt_norm(x))
+        x = F.silu(x)
         return self.out_proj(x)
 
 
@@ -259,7 +248,6 @@ class RationalQuadraticCoupling2D(nn.Module):
         num_blocks: int,
         num_bins: int,
         tail_bound: float,
-        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if transform_dim not in (0, 1):
@@ -272,13 +260,11 @@ class RationalQuadraticCoupling2D(nn.Module):
         out_dim = 3 * num_bins - 1
         self.in_proj = nn.Sequential(
             nn.Linear(1 + context_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
         self.blocks = nn.ModuleList(
-            [ResidualMLPBlock(hidden_dim, dropout=dropout) for _ in range(num_blocks)]
+            [ResidualMLPBlock(hidden_dim) for _ in range(num_blocks)]
         )
-        self.out_norm = nn.LayerNorm(hidden_dim)
         self.out_proj = nn.Linear(hidden_dim, out_dim)
         # Near-identity initialization for stable early flow optimization
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=1e-3)
@@ -293,7 +279,7 @@ class RationalQuadraticCoupling2D(nn.Module):
         h = self.in_proj(inp)
         for blk in self.blocks:
             h = blk(h)
-        raw = self.out_proj(F.silu(self.out_norm(h)))
+        raw = self.out_proj(F.silu(h))
         k = self.num_bins
         return raw[..., :k], raw[..., k : 2 * k], raw[..., 2 * k :]
 
@@ -332,10 +318,8 @@ class ConditionalSplineFlow2D(nn.Module):
         super().__init__()
         self.context_net = nn.Sequential(
             nn.Linear(cond_in_dim, cfg.context_hidden_dim),
-            nn.LayerNorm(cfg.context_hidden_dim),
             nn.SiLU(),
             nn.Linear(cfg.context_hidden_dim, cfg.context_hidden_dim),
-            nn.LayerNorm(cfg.context_hidden_dim),
             nn.SiLU(),
         )
         self.transforms = nn.ModuleList(
@@ -347,7 +331,6 @@ class ConditionalSplineFlow2D(nn.Module):
                     num_blocks=cfg.flow_num_blocks,
                     num_bins=cfg.flow_num_bins,
                     tail_bound=cfg.flow_tail_bound,
-                    dropout=cfg.dropout,
                 )
                 for i in range(cfg.flow_num_transforms)
             ]

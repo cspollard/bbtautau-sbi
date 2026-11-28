@@ -148,7 +148,7 @@ def main() -> None:
     lin_clf = nn.Linear(d_emb, 1).to(device)
     mlp_clf = nn.Sequential(
         nn.Linear(d_emb, 64), nn.LayerNorm(64), nn.SiLU(),
-        ResidualMLPBlock(64, dropout=0.1), nn.LayerNorm(64), nn.SiLU(), nn.Linear(64, 1)
+        ResidualMLPBlock(64), nn.SiLU(), nn.Linear(64, 1)
     ).to(device)
 
     for clf, epochs_c in [(lin_clf, 200), (mlp_clf, 200)]:
