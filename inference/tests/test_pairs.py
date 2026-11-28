@@ -684,3 +684,54 @@ def test_stage1_ramped_info_weighting(tmp_path) -> None:
 
     hist = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist["val_nll"]) == 2 and all(np.isfinite(hist["val_nll"]))
+
+
+def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
+    from pairs_bbtautau.benchmarks import (
+        BinnedClassifierNuisanceModel,
+        make_theta_grid,
+        train_nominal_classifier,
+    )
+    from pairs_bbtautau.config import NuisanceConfig
+    from pairs_bbtautau.data import featurize_raw_jets
+    from pairs_bbtautau.physics import apply_shape_nuisance_to_raw_jets, build_nuisance_model
+
+    rng = np.random.default_rng(321)
+    n_mc = 80
+    raw_jets = np.zeros((n_mc, 6, 6), dtype=np.float32)
+    raw_jets[:, :4, 3:6] = rng.normal(0.0, 30.0, size=(n_mc, 4, 3)).astype(np.float32)
+    raw_jets[:, :2, 0] = 1.0
+    raw_jets[:, 2:4, 2] = 1.0
+    jmask = np.zeros((n_mc, 6), dtype=bool)
+    jmask[:, :4] = True
+    invs = rng.normal(0.0, 1.0, size=(n_mc, 16)).astype(np.float32)
+    procs = {
+        "top": ProcessData("top", raw_jets, jmask, invs, np.ones((n_mc, 1)), n_mc, n_mc),
+        "HH": ProcessData("HH", raw_jets, jmask, invs, np.ones((n_mc, 3)), n_mc, n_mc),
+    }
+    dcfg = DataConfig(backgrounds=("top",), signal="HH", lumi_pb_inv=1.0, max_jets=6)
+    splits, fstats = build_splits(procs, dcfg)
+    prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=5.0, kl_min=-2.0, kl_max=4.0))
+    mcfg = ModelConfig(embed_dim=8, jet_hidden_dim=16, jet_num_heads=2, jet_num_layers=1, event_hidden_dim=16, event_num_blocks=1)
+    dev = torch.device("cpu")
+
+    clf = train_nominal_classifier(
+        splits["train_s1"], splits["val"], mcfg, dev, epochs=2, batches_per_epoch=2, batch_size=16
+    )
+    ncfg = NuisanceConfig(mode="norm_shape")
+    nuis = build_nuisance_model(ncfg)
+    tmpl_sampler = ProcessSampler(splits["train_s3"], nuis, feature_stats=fstats)
+    binned = BinnedClassifierNuisanceModel(
+        clf, tmpl_sampler, fstats, nuis, dev, n_bins=6, n_nuis_samples=8
+    )
+
+    # Generate an observed histogram at a non-nominal nuisance point (JES=+3%, TES=-3%, top norm=1.3x)
+    test_pool = splits["test"].processes["top"]
+    shifted = apply_shape_nuisance_to_raw_jets(test_pool.raw_jets, test_pool.jet_mask, 1.03, 0.97, 0.05, rng=rng)
+    jf, ef, _ = featurize_raw_jets(shifted, test_pool.jet_mask, fstats)
+    sc = clf.score_arrays(jf, test_pool.jet_mask, ef, device=dev)
+    obs_hist = np.histogram(sc, bins=binned.bin_edges, weights=test_pool.weights[:, 0] * 1.3)[0][None, :]
+
+    mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=11, n_kl=13)
+    ll = binned.log_likelihood_grid(obs_hist, mu_grid, kl_grid)
+    assert ll.shape == (1, 11, 13) and np.all(np.isfinite(ll))

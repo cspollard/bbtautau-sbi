@@ -20,14 +20,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
-from .data import FeatureStats, SplitDataset
+from .data import FeatureStats, SplitDataset, featurize_raw_jets
 from .metrics import (
     EvaluationResults,
     compute_empirical_coverage_1d,
     compute_empirical_coverage_2d_hpd,
 )
 from .models import PerEventEmbedder, ResidualMLPBlock
-from .physics import ProcessSampler, UniformPrior2D, compute_hh_weights, hh_reweight_coefficients
+from .physics import (
+    NuisanceModel,
+    NuisanceSample,
+    ProcessSampler,
+    UniformPrior2D,
+    apply_shape_nuisance_to_raw_jets,
+    compute_hh_weights,
+    hh_reweight_coefficients,
+)
 
 
 def make_theta_grid(
@@ -612,3 +620,240 @@ def evaluate_nre_oracle_sets(
         rng=rng,
     )
     return results, log_post_grid, mu_grid, kl_grid
+
+
+class NominalClassifier(nn.Module):
+    """50-50 signal-vs-background binary classifier whose logit estimates ln(p_s / p_b)."""
+
+    def __init__(self, jet_feat_dim: int, evt_feat_dim: int, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.embedder = PerEventEmbedder(jet_feat_dim, evt_feat_dim, cfg)
+        self.head = nn.Linear(cfg.embed_dim, 1)
+
+    def forward(self, jet_feats: torch.Tensor, jet_mask: torch.Tensor, evt_feats: torch.Tensor) -> torch.Tensor:
+        return self.head(self.embedder(jet_feats, jet_mask, evt_feats)).squeeze(-1)
+
+    @torch.no_grad()
+    def score_arrays(
+        self,
+        jet_feats: np.ndarray,
+        jet_mask: np.ndarray,
+        evt_feats: np.ndarray,
+        device: torch.device,
+        batch_size: int = 2048,
+    ) -> np.ndarray:
+        self.eval()
+        n = jet_feats.shape[0]
+        if n == 0:
+            return np.empty(0, dtype=np.float32)
+        out = np.empty(n, dtype=np.float32)
+        for s in range(0, n, batch_size):
+            e = min(s + batch_size, n)
+            jf = torch.from_numpy(jet_feats[s:e]).to(device)
+            jm = torch.from_numpy(jet_mask[s:e]).to(device)
+            ef = torch.from_numpy(evt_feats[s:e]).to(device)
+            out[s:e] = self(jf, jm, ef).cpu().numpy()
+        return out
+
+
+def train_nominal_classifier(
+    train_split: SplitDataset,
+    val_split: SplitDataset,
+    cfg: ModelConfig,
+    device: torch.device,
+    hh_k_factor: float = 1.0,
+    epochs: int = 12,
+    batches_per_epoch: int = 100,
+    batch_size: int = 512,
+    lr: float = 5e-4,
+    seed: int = 123,
+) -> NominalClassifier:
+    """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances."""
+    train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
+    val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor)
+
+    sig_pool = train_split.processes[train_split.signal]
+    model = NominalClassifier(
+        jet_feat_dim=sig_pool.jet_features.shape[-1],
+        evt_feat_dim=sig_pool.evt_features.shape[-1],
+        cfg=cfg,
+    ).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=5e-4)
+    rng = np.random.default_rng(seed)
+
+    def sample_50_50(smp: ProcessSampler, bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        half = bs // 2
+        idx_s = smp._draw_process_indices(smp.signal, half, 1.0, rng)
+        sp = smp.split.processes[smp.signal]
+        bkg_probs = np.array([smp.bkg_yields[b] for b in smp.backgrounds], dtype=np.float64)
+        bkg_probs /= max(bkg_probs.sum(), 1e-12)
+        bkg_counts = rng.multinomial(bs - half, bkg_probs)
+        jf_parts = [sp.jet_features[idx_s]]
+        jm_parts = [sp.jet_mask[idx_s]]
+        ef_parts = [sp.evt_features[idx_s]]
+        for b, nb in zip(smp.backgrounds, bkg_counts):
+            if nb <= 0:
+                continue
+            ib = smp._draw_process_indices(b, int(nb), 1.0, rng)
+            bp = smp.split.processes[b]
+            jf_parts.append(bp.jet_features[ib])
+            jm_parts.append(bp.jet_mask[ib])
+            ef_parts.append(bp.evt_features[ib])
+        jf = torch.from_numpy(np.concatenate(jf_parts, axis=0))
+        jm = torch.from_numpy(np.concatenate(jm_parts, axis=0))
+        ef = torch.from_numpy(np.concatenate(ef_parts, axis=0))
+        y = torch.cat([torch.ones(half), torch.zeros(bs - half)], dim=0)
+        return jf, jm, ef, y
+
+    val_batch = sample_50_50(val_sampler, 4096)
+    best_val = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    for _ in range(epochs):
+        model.train()
+        for _ in range(batches_per_epoch):
+            jf, jm, ef, y = [t.to(device) for t in sample_50_50(train_sampler, batch_size)]
+            loss = F.binary_cross_entropy_with_logits(model(jf, jm, ef), y)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            jf_v, jm_v, ef_v, y_v = [t.to(device) for t in val_batch]
+            vloss = float(F.binary_cross_entropy_with_logits(model(jf_v, jm_v, ef_v), y_v).item())
+        if vloss < best_val:
+            best_val = vloss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    model.load_state_dict(best_state)
+    return model
+
+
+class BinnedClassifierNuisanceModel:
+    """1D binned Poisson likelihood over nominal ln(p_s/p_b) with nuisance marginalization."""
+
+    def __init__(
+        self,
+        classifier: NominalClassifier,
+        template_sampler: ProcessSampler,
+        feature_stats: FeatureStats,
+        nuisance_model: NuisanceModel,
+        device: torch.device,
+        n_bins: int = 20,
+        n_nuis_samples: int = 64,
+        seed: int = 42,
+        eps: float = 1e-6,
+    ) -> None:
+        self.classifier = classifier
+        self.feature_stats = feature_stats
+        self.nuisance_model = nuisance_model
+        self.device = device
+        self.eps = eps
+
+        split = template_sampler.split
+        sig_pool = split.processes[template_sampler.signal]
+        sig_scores = classifier.score_arrays(
+            sig_pool.jet_features, sig_pool.jet_mask, sig_pool.evt_features, device=device
+        )
+        bkg_scores = np.concatenate(
+            [
+                classifier.score_arrays(
+                    split.processes[b].jet_features,
+                    split.processes[b].jet_mask,
+                    split.processes[b].evt_features,
+                    device=device,
+                )
+                for b in template_sampler.backgrounds
+            ]
+        )
+        all_scores = np.concatenate([sig_scores, bkg_scores])
+        q_edges = np.quantile(all_scores, np.linspace(0.0, 1.0, n_bins + 1))
+        q_edges[0] = -np.inf
+        q_edges[-1] = np.inf
+        self.bin_edges = np.unique(q_edges)
+        self.n_bins = len(self.bin_edges) - 1
+
+        rng = np.random.default_rng(seed)
+        psi_batch = nuisance_model.sample_prior(n_nuis_samples, rng)
+        has_shape = nuisance_model.has_shape_nuisances()
+
+        # Precompute nominal templates once if shape nuisances are inactive
+        nom_bkg = {
+            b: np.histogram(
+                classifier.score_arrays(
+                    split.processes[b].jet_features,
+                    split.processes[b].jet_mask,
+                    split.processes[b].evt_features,
+                    device=device,
+                ),
+                bins=self.bin_edges,
+                weights=split.processes[b].weights[:, 0],
+            )[0]
+            for b in template_sampler.backgrounds
+        }
+        nom_hh = np.stack(
+            [
+                np.histogram(sig_scores, bins=self.bin_edges, weights=template_sampler.hh_weights[:, c])[0]
+                for c in range(3)
+            ],
+            axis=0,
+        )
+
+        self.bkg_templates = np.zeros((n_nuis_samples, self.n_bins), dtype=np.float64)
+        self.hh_templates = np.zeros((n_nuis_samples, 3, self.n_bins), dtype=np.float64)
+
+        for r in range(n_nuis_samples):
+            psi_r = psi_batch.slice(r)
+            if has_shape:
+                jes = float(psi_r.get("jes_scale", 1.0))
+                tes = float(psi_r.get("tes_scale", 1.0))
+                jer = float(psi_r.get("jer_scale", 0.0))
+                for b in template_sampler.backgrounds:
+                    pool = split.processes[b]
+                    shifted = apply_shape_nuisance_to_raw_jets(pool.raw_jets, pool.jet_mask, jes, tes, jer, rng=rng)
+                    jf, ef, pass_w = featurize_raw_jets(shifted, pool.jet_mask, feature_stats)
+                    sc = classifier.score_arrays(jf, pool.jet_mask, ef, device=device)
+                    w = pool.weights[:, 0] * pass_w * nuisance_model.process_rate_multiplier(b, psi_r)
+                    self.bkg_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w)[0]
+                shifted_s = apply_shape_nuisance_to_raw_jets(sig_pool.raw_jets, sig_pool.jet_mask, jes, tes, jer, rng=rng)
+                jf_s, ef_s, pass_ws = featurize_raw_jets(shifted_s, sig_pool.jet_mask, feature_stats)
+                sc_s = classifier.score_arrays(jf_s, sig_pool.jet_mask, ef_s, device=device)
+                s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
+                for c in range(3):
+                    self.hh_templates[r, c] = np.histogram(
+                        sc_s, bins=self.bin_edges, weights=template_sampler.hh_weights[:, c] * pass_ws * s_mult
+                    )[0]
+            else:
+                for b in template_sampler.backgrounds:
+                    self.bkg_templates[r] += nom_bkg[b] * nuisance_model.process_rate_multiplier(b, psi_r)
+                self.hh_templates[r] = nom_hh * nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
+
+    def log_likelihood_grid(
+        self,
+        observed_counts: np.ndarray,
+        mu_grid: np.ndarray,
+        kl_grid: np.ndarray,
+    ) -> np.ndarray:
+        """Compute nuisance-marginalized binned Poisson log-likelihood (N_sets, n_mu, n_kl)."""
+        obs = np.asarray(observed_counts, dtype=np.float64)  # (N_sets, B)
+        c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kl_grid)  # (n_kl,)
+        # (R, n_kl, B)
+        hh_kl = (
+            c_nom[None, :, None] * self.hh_templates[:, 0:1, :]
+            + c_kl0[None, :, None] * self.hh_templates[:, 1:2, :]
+            + c_kl2[None, :, None] * self.hh_templates[:, 2:3, :]
+        )
+        # (R, n_mu, n_kl, B)
+        lam = np.maximum(
+            self.bkg_templates[:, None, None, :] + mu_grid[None, :, None, None] * hh_kl[:, None, :, :],
+            self.eps,
+        )
+        log_lam = np.log(lam)
+        const = gammaln(obs + 1.0).sum(axis=-1)  # (N_sets,)
+        sum_lam = lam.sum(axis=-1)  # (R, n_mu, n_kl)
+        # (N_sets, R, n_mu, n_kl)
+        n_log_lam = np.einsum("sb,rmkb->srmk", obs, log_lam)
+        ll_per_psi = n_log_lam - sum_lam[None, :, :, :] - const[:, None, None, None]
+        return logsumexp(ll_per_psi, axis=1) - math.log(self.bkg_templates.shape[0])
