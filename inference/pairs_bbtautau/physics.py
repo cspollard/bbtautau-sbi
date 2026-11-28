@@ -691,6 +691,7 @@ class ProcessSampler:
         jes_sigma: float,
         tes_sigma: float,
         fixed_thetas: np.ndarray | None = None,
+        mc_bootstrap: bool = False,
     ) -> dict[str, np.ndarray]:
         """Generate Stage 2/3 aggregates with continuous JES/TES shape & acceptance shifts.
 
@@ -730,6 +731,8 @@ class ProcessSampler:
                 sb = shape_basis[b]
                 acc = _acceptance_factor(sb)
                 w_eff = self.split.processes[b].weights[:, 0] * acc * self.nuisance_model.process_rate_multiplier(b, psi_j)
+                if mc_bootstrap:
+                    w_eff = w_eff * rng.poisson(1.0, size=w_eff.shape[0])
                 lam_b = float(w_eff.sum())
                 n_b = int(rng.poisson(max(lam_b, 0.0)))
                 if n_b > 0 and lam_b > 0.0:
@@ -752,6 +755,8 @@ class ProcessSampler:
                 * acc_s
                 * self.nuisance_model.process_rate_multiplier(self.signal, psi_j)
             )
+            if mc_bootstrap:
+                w_eff_s = w_eff_s * rng.poisson(1.0, size=w_eff_s.shape[0])
             lam_hh = float(w_eff_s.sum())
             n_hh = int(rng.poisson(max(lam_hh, 0.0)))
             hh_counts[j] = n_hh

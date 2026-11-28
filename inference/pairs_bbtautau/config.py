@@ -125,7 +125,7 @@ class TrainConfig:
     stage2_n_train_sets: int = 20_000
     stage2_n_val_sets: int = 4_000
     stage2_n_test_sets: int = 2_000
-    stage2_mc_bootstrap: bool = False
+    stage2_mc_bootstrap: bool = True
 
     # Stage 3: Finetuning conditional normalizing flow head on cached aggregates
     stage3_epochs: int = 80
@@ -136,7 +136,6 @@ class TrainConfig:
     stage3_patience: int = 15
     stage3_grad_clip: float = 1.0
     stage3_reinit_head: bool = True
-    stage3_mc_aug: bool = True
 
     # Evaluation
     eval_num_samples: int = 1000

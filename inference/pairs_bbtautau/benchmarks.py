@@ -802,7 +802,33 @@ class BinnedClassifierNuisanceModel:
         )
 
         self.bkg_templates = np.zeros((n_nuis_samples, self.n_bins), dtype=np.float64)
+        self.bkg_w2_templates = np.zeros((n_nuis_samples, self.n_bins), dtype=np.float64)
         self.hh_templates = np.zeros((n_nuis_samples, 3, self.n_bins), dtype=np.float64)
+        self.hh_w2_templates = np.zeros((n_nuis_samples, 3, 3, self.n_bins), dtype=np.float64)
+
+        nom_bkg_w2 = {
+            b: np.histogram(
+                classifier.score_arrays(
+                    split.processes[b].jet_features,
+                    split.processes[b].jet_mask,
+                    split.processes[b].evt_features,
+                    device=device,
+                ),
+                bins=self.bin_edges,
+                weights=split.processes[b].weights[:, 0] ** 2,
+            )[0]
+            for b in template_sampler.backgrounds
+        }
+        nom_hh_w2 = np.zeros((3, 3, self.n_bins), dtype=np.float64)
+        for a in range(3):
+            for c in range(a, 3):
+                h_ac = np.histogram(
+                    sig_scores,
+                    bins=self.bin_edges,
+                    weights=template_sampler.hh_weights[:, a] * template_sampler.hh_weights[:, c],
+                )[0]
+                nom_hh_w2[a, c] = h_ac
+                nom_hh_w2[c, a] = h_ac
 
         for r in range(n_nuis_samples):
             psi_r = psi_batch.slice(r)
@@ -817,28 +843,39 @@ class BinnedClassifierNuisanceModel:
                     sc = classifier.score_arrays(jf, pool.jet_mask, ef, device=device)
                     w = pool.weights[:, 0] * pass_w * nuisance_model.process_rate_multiplier(b, psi_r)
                     self.bkg_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w)[0]
+                    self.bkg_w2_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w**2)[0]
                 shifted_s = apply_shape_nuisance_to_raw_jets(sig_pool.raw_jets, sig_pool.jet_mask, jes, tes, jer, rng=rng)
                 jf_s, ef_s, pass_ws = featurize_raw_jets(shifted_s, sig_pool.jet_mask, feature_stats)
                 sc_s = classifier.score_arrays(jf_s, sig_pool.jet_mask, ef_s, device=device)
                 s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
+                w_sig = template_sampler.hh_weights * (pass_ws * s_mult)[:, None]
                 for c in range(3):
-                    self.hh_templates[r, c] = np.histogram(
-                        sc_s, bins=self.bin_edges, weights=template_sampler.hh_weights[:, c] * pass_ws * s_mult
-                    )[0]
+                    self.hh_templates[r, c] = np.histogram(sc_s, bins=self.bin_edges, weights=w_sig[:, c])[0]
+                for a in range(3):
+                    for c in range(a, 3):
+                        h_ac = np.histogram(sc_s, bins=self.bin_edges, weights=w_sig[:, a] * w_sig[:, c])[0]
+                        self.hh_w2_templates[r, a, c] = h_ac
+                        self.hh_w2_templates[r, c, a] = h_ac
             else:
                 for b in template_sampler.backgrounds:
-                    self.bkg_templates[r] += nom_bkg[b] * nuisance_model.process_rate_multiplier(b, psi_r)
-                self.hh_templates[r] = nom_hh * nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
+                    mult = nuisance_model.process_rate_multiplier(b, psi_r)
+                    self.bkg_templates[r] += nom_bkg[b] * mult
+                    self.bkg_w2_templates[r] += nom_bkg_w2[b] * (mult**2)
+                s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
+                self.hh_templates[r] = nom_hh * s_mult
+                self.hh_w2_templates[r] = nom_hh_w2 * (s_mult**2)
 
     def log_likelihood_grid(
         self,
         observed_counts: np.ndarray,
         mu_grid: np.ndarray,
         kl_grid: np.ndarray,
+        include_mc_stat: bool = True,
     ) -> np.ndarray:
-        """Compute nuisance-marginalized binned Poisson log-likelihood (N_sets, n_mu, n_kl)."""
+        """Compute nuisance-marginalized binned Poisson (or Gamma-Poisson MC-stat) log-likelihood."""
         obs = np.asarray(observed_counts, dtype=np.float64)  # (N_sets, B)
         c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kl_grid)  # (n_kl,)
+        c_mat = np.stack([c_nom, c_kl0, c_kl2], axis=-1)  # (n_kl, 3)
         # (R, n_kl, B)
         hh_kl = (
             c_nom[None, :, None] * self.hh_templates[:, 0:1, :]
@@ -850,10 +887,34 @@ class BinnedClassifierNuisanceModel:
             self.bkg_templates[:, None, None, :] + mu_grid[None, :, None, None] * hh_kl[:, None, :, :],
             self.eps,
         )
-        log_lam = np.log(lam)
         const = gammaln(obs + 1.0).sum(axis=-1)  # (N_sets,)
-        sum_lam = lam.sum(axis=-1)  # (R, n_mu, n_kl)
-        # (N_sets, R, n_mu, n_kl)
-        n_log_lam = np.einsum("sb,rmkb->srmk", obs, log_lam)
-        ll_per_psi = n_log_lam - sum_lam[None, :, :, :] - const[:, None, None, None]
+        if not include_mc_stat:
+            log_lam = np.log(lam)
+            sum_lam = lam.sum(axis=-1)  # (R, n_mu, n_kl)
+            n_log_lam = np.einsum("sb,rmkb->srmk", obs, log_lam)
+            ll_per_psi = n_log_lam - sum_lam[None, :, :, :] - const[:, None, None, None]
+            return logsumexp(ll_per_psi, axis=1) - math.log(self.bkg_templates.shape[0])
+
+        # Exact Gamma-Poisson (Negative Binomial) marginalization over finite-MC template variance
+        hh_w2_kl = np.einsum("ka,kc,racb->rkb", c_mat, c_mat, self.hh_w2_templates)  # (R, n_kl, B)
+        var_mc = np.maximum(
+            self.bkg_w2_templates[:, None, None, :] + (mu_grid[None, :, None, None] ** 2) * hh_w2_kl[:, None, :, :],
+            0.0,
+        )
+        use_nb = var_mc > (1e-8 * (lam**2))
+        alpha = np.where(use_nb, (lam**2) / np.maximum(var_mc, 1e-18), 1e8)
+        beta = np.where(use_nb, lam / np.maximum(var_mc, 1e-18), 1e8 / np.maximum(lam, self.eps))
+        # Broadcast to (N_sets, R, n_mu, n_kl, B)
+        obs_b = obs[:, None, None, None, :]
+        a_b = alpha[None, :, :, :, :]
+        b_b = beta[None, :, :, :, :]
+        nb_ll = (
+            gammaln(obs_b + a_b)
+            - gammaln(a_b)
+            + a_b * (np.log(b_b) - np.log1p(b_b))
+            - obs_b * np.log1p(b_b)
+        )
+        pois_ll = obs_b * np.log(lam[None, :, :, :, :]) - lam[None, :, :, :, :]
+        bin_ll = np.where(use_nb[None, :, :, :, :], nb_ll, pois_ll)
+        ll_per_psi = bin_ll.sum(axis=-1) - const[:, None, None, None]
         return logsumexp(ll_per_psi, axis=1) - math.log(self.bkg_templates.shape[0])

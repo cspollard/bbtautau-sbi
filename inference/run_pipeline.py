@@ -108,7 +108,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stage2-test-sets", type=int, default=2_000)
     p.add_argument(
         "--stage2-mc-bootstrap",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Bootstrap Stage 2 train MC weights via m_i ~ Poisson(1) (exact MC-stat marginalization).",
     )
 
@@ -118,7 +119,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stage3-lr", type=float, default=4e-4)
     p.add_argument("--stage3-patience", type=int, default=15)
     p.add_argument("--no-stage3-reinit-head", action="store_true")
-    p.add_argument("--no-stage3-mc-aug", action="store_true")
 
     # Nuisance parameters
     p.add_argument(
@@ -186,7 +186,6 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage3_lr=args.stage3_lr,
             stage3_patience=args.stage3_patience,
             stage3_reinit_head=not args.no_stage3_reinit_head,
-            stage3_mc_aug=(not args.no_stage3_mc_aug) and (not args.stage2_mc_bootstrap),
             eval_num_samples=args.eval_samples,
         ),
         nuisance=NuisanceConfig(

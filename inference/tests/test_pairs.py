@@ -733,5 +733,7 @@ def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
     obs_hist = np.histogram(sc, bins=binned.bin_edges, weights=test_pool.weights[:, 0] * 1.3)[0][None, :]
 
     mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=11, n_kl=13)
-    ll = binned.log_likelihood_grid(obs_hist, mu_grid, kl_grid)
-    assert ll.shape == (1, 11, 13) and np.all(np.isfinite(ll))
+    ll_nb = binned.log_likelihood_grid(obs_hist, mu_grid, kl_grid, include_mc_stat=True)
+    ll_pois = binned.log_likelihood_grid(obs_hist, mu_grid, kl_grid, include_mc_stat=False)
+    assert ll_nb.shape == (1, 11, 13) and np.all(np.isfinite(ll_nb))
+    assert ll_pois.shape == (1, 11, 13) and np.all(np.isfinite(ll_pois))

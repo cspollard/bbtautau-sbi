@@ -321,37 +321,6 @@ def _embed_split(
     return embeddings
 
 
-def _estimate_finite_mc_covariance(
-    train_s3_split: SplitDataset,
-    val_split: SplitDataset,
-    embeddings_train_s3: dict[str, np.ndarray],
-) -> np.ndarray:
-    """Estimate finite-MC pool shift covariance purely from Stage 3 training embeddings.
-
-    Accounts for independent MC pool statistical fluctuations between train_s3 and
-    held-out splits (val/test) without touching held-out embeddings.
-    """
-    embed_dim = int(next(iter(embeddings_train_s3.values())).shape[1])
-    bkg_yields = {
-        b: float(train_s3_split.processes[b].weights[:, 0].sum())
-        for b in train_s3_split.backgrounds
-    }
-    tot_bkg = max(sum(bkg_yields.values()), 1e-12)
-    cov_mc = np.zeros((embed_dim, embed_dim), dtype=np.float64)
-
-    for b in train_s3_split.backgrounds:
-        f_b = bkg_yields[b] / tot_bkg
-        e_b = embeddings_train_s3[b].astype(np.float64)
-        if e_b.shape[0] < 2:
-            continue
-        cov_b = np.cov(e_b, rowvar=False)
-        m_tr = float(train_s3_split.processes[b].num_events)
-        m_val = float(val_split.processes[b].num_events)
-        cov_mc += (f_b * f_b) * cov_b * (1.0 / m_tr + 1.0 / m_val)
-
-    return cov_mc.astype(np.float32)
-
-
 @torch.no_grad()
 def _build_shape_basis(
     model: PairsModel,
@@ -438,12 +407,6 @@ def run_stage2(
         )
     torch.save(all_embeddings, cache_dir / "event_embeddings.pt")
 
-    cov_mc = _estimate_finite_mc_covariance(
-        splits["train_s3"],
-        splits["val"],
-        all_embeddings["train_s3"],
-    )
-
     split_map = {
         "train": ("train_s3", tcfg.stage2_n_train_sets),
         "val": ("val", tcfg.stage2_n_val_sets),
@@ -472,6 +435,7 @@ def run_stage2(
                 rng=rng,
                 jes_sigma=cfg.nuisance.jes_sigma,
                 tes_sigma=cfg.nuisance.tes_sigma,
+                mc_bootstrap=(agg_key == "train" and tcfg.stage2_mc_bootstrap),
             )
         else:
             agg = sampler.sample_aggregated_datasets(
@@ -481,8 +445,6 @@ def run_stage2(
                 rng=rng,
                 mc_bootstrap=(agg_key == "train" and tcfg.stage2_mc_bootstrap),
             )
-        if agg_key == "train":
-            agg["cov_mc"] = cov_mc
         aggregates[agg_key] = agg
         torch.save(agg, cache_dir / f"agg_{agg_key}.pt")
         print(
@@ -567,19 +529,8 @@ def train_stage3(
     )
 
     tbar_train_np = agg_train["T_bar"]
-    cov_mc = agg_train.get("cov_mc")
-    use_mc_aug = bool(tcfg.stage3_mc_aug and cov_mc is not None)
-
     tbar_mean = torch.from_numpy(tbar_train_np.mean(axis=0)).float()
     tbar_var = tbar_train_np.var(axis=0).astype(np.float64)
-    L_mc_t = None
-    if use_mc_aug:
-        cov_mc64 = np.asarray(cov_mc, dtype=np.float64)
-        tbar_var = tbar_var + np.diag(cov_mc64)
-        embed_dim = cov_mc64.shape[0]
-        L_mc = np.linalg.cholesky(cov_mc64 + 1e-10 * np.eye(embed_dim))
-        L_mc_t = torch.from_numpy(L_mc).float().to(device)
-
     tbar_std = torch.from_numpy(np.sqrt(np.maximum(tbar_var, 1e-10))).float()
 
     logn_train_np = np.log(agg_train["N"].astype(np.float64) + 1.0)
@@ -623,9 +574,6 @@ def train_stage3(
             idx = perm[start : start + tcfg.stage3_batch_size]
             th = train_theta[idx].to(device)
             tb = train_tbar[idx].to(device)
-            if L_mc_t is not None:
-                eps = torch.randn(tb.shape[0], tb.shape[1], device=device, dtype=tb.dtype) @ L_mc_t.T
-                tb = tb + eps
             nc = train_counts[idx].to(device)
 
             optimizer.zero_grad(set_to_none=True)
