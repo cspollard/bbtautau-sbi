@@ -739,7 +739,7 @@ class BinnedClassifierNuisanceModel:
         nuisance_model: NuisanceModel,
         device: torch.device,
         n_bins: int = 20,
-        min_bkg_per_bin: float = 2.0,
+        min_sb_per_bin: float = 0.5,
         n_nuis_samples: int = 64,
         seed: int = 42,
         eps: float = 1e-6,
@@ -779,18 +779,18 @@ class BinnedClassifierNuisanceModel:
         fine_edges = np.linspace(0.0, u_hi, max(n_bins * 4, 40) + 1, dtype=np.float64)
         fine_edges[0] = -np.inf
         fine_edges[-1] = np.inf
-        fine_bkg = sum(
+        fine_sb = np.histogram(sig_scores, bins=fine_edges, weights=template_sampler.hh_weights[:, 0])[0] + sum(
             np.histogram(nom_bkg_scores[b], bins=fine_edges, weights=split.processes[b].weights[:, 0])[0]
             for b in template_sampler.backgrounds
         )
-        # Merge from highest ln(1+s/b) bin downward so every bin has >= min_bkg_per_bin expected events
+        # Merge from highest ln(1+s/b) bin downward so every bin has >= min_sb_per_bin expected events
         merged_edges = [np.inf]
-        acc_b = 0.0
-        for i in range(len(fine_bkg) - 1, 0, -1):
-            acc_b += float(fine_bkg[i])
-            if acc_b >= min_bkg_per_bin:
+        acc_sb = 0.0
+        for i in range(len(fine_sb) - 1, 0, -1):
+            acc_sb += float(fine_sb[i])
+            if acc_sb >= min_sb_per_bin:
                 merged_edges.append(float(fine_edges[i]))
-                acc_b = 0.0
+                acc_sb = 0.0
         merged_edges.append(-np.inf)
         self.bin_edges = np.unique(np.array(merged_edges[::-1], dtype=np.float64))
         self.n_bins = len(self.bin_edges) - 1
