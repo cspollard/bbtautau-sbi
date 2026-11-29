@@ -155,6 +155,16 @@ class NuisanceModel(ABC):
     ) -> float:
         """Return multiplicative rate scaling induced by psi for a given process."""
 
+    def rate_multipliers(self, process_name: str, psi: NuisanceSample, n_sets: int) -> np.ndarray:
+        """``process_rate_multiplier`` for every set of ``psi`` at once, shape (n_sets,) float64.
+
+        Default: the per-set Python loop over ``psi.slice(i)`` (always correct); subclasses override with
+        a vectorised version that returns bit-identical values.
+        """
+        return np.array(
+            [self.process_rate_multiplier(process_name, psi.slice(i)) for i in range(n_sets)], dtype=np.float64
+        )
+
     @abstractmethod
     def has_shape_nuisances(self) -> bool:
         """Return True if psi modifies per-event features or relative event weights."""
@@ -172,6 +182,9 @@ class StatOnlyNuisanceModel(NuisanceModel):
         psi: dict[str, float] | None,
     ) -> float:
         return 1.0
+
+    def rate_multipliers(self, process_name: str, psi: NuisanceSample, n_sets: int) -> np.ndarray:
+        return np.ones(n_sets, dtype=np.float64)
 
     def has_shape_nuisances(self) -> bool:
         return False
@@ -205,6 +218,11 @@ class LogNormalNormNuisanceModel(NuisanceModel):
         if psi is None or process_name not in psi:
             return 1.0
         return float(psi[process_name])
+
+    def rate_multipliers(self, process_name: str, psi: NuisanceSample, n_sets: int) -> np.ndarray:
+        if process_name not in psi.values:
+            return np.ones(n_sets, dtype=np.float64)
+        return np.asarray(psi.values[process_name], dtype=np.float64).reshape(n_sets)
 
     def has_shape_nuisances(self) -> bool:
         return False
@@ -397,6 +415,30 @@ class ProcessSampler:
             self.hh_env_prop_cdf = np.cumsum(q_env) / q_env.sum()
             self.hh_env_prop_iw = p_env / np.maximum(q_env, 1e-12)
 
+        # Analytic per-slot HH sampling (see ``_hh_indices_analytic``): prefix sums of the three basis columns
+        # (and of basis x score for classifier IS) so the kl-dependent CDF is evaluated on demand.
+        self.hh_analytic = True  # set False to force the dense reference path (tests / debugging)
+        b3 = self.hh_weights
+        self._hh_P = np.cumsum(b3, axis=0)
+        self._hh_S = self._hh_P[-1].copy()
+        if self.hh_scores is not None:
+            self._hh_Q = np.cumsum(b3 * self.hh_scores[:, None], axis=0)
+            self._hh_T = self._hh_Q[-1].copy()
+        # Events whose clamped weight max(c(kl).b, 0) can differ from c(kl).b for some kl in the validated
+        # range: w(kl) = a2 kl^2 + a1 kl + a0 is a quadratic, so its minimum over [lo, hi] is at an end point
+        # or the vertex. (A tiny negative-weight tail: 2 of 27690 events in the production pool, ~1e-10.)
+        lo, hi = self._hh_kl_range = (-20.0, 20.0)
+        a2 = -b3[:, 0] + 0.5 * b3[:, 1] + 0.5 * b3[:, 2]
+        a1 = 2.0 * b3[:, 0] - 1.5 * b3[:, 1] - 0.5 * b3[:, 2]
+        a0 = b3[:, 1]
+        wmin = np.minimum(a2 * lo * lo + a1 * lo + a0, a2 * hi * hi + a1 * hi + a0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vtx = np.where(a2 > 0.0, -a1 / (2.0 * a2), lo)
+        vtx = np.clip(vtx, lo, hi)
+        wmin = np.minimum(wmin, a2 * vtx * vtx + a1 * vtx + a0)
+        scale = np.maximum(np.abs(b3).max(axis=1), 1e-300)
+        self._hh_neg = np.nonzero(wmin < 1e-9 * scale)[0]  # sorted candidate event indices (superset is harmless)
+
     def total_bkg_yield(self, psi: dict[str, float] | None = None) -> float:
         """Expected total background events, with the nuisance rate multipliers of ``psi`` applied."""
         return sum(
@@ -449,6 +491,120 @@ class ProcessSampler:
             0, pool.num_events - 1
         )
 
+    def _hh_indices_reference(self, kls: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Dense reference HH event sampling: per slot, build the clamped weight vector over all HH events,
+        its (importance-score mixed) CDF, and invert it at ``u``. O(slots x M_hh) in float64.
+
+        Returns ``(event_index (n,), importance ratio p/q (n,))`` (ratio = 1 without ``event_scores``).
+        """
+        n_events = self.split.processes[self.signal].num_events
+        c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kls)
+        chunk_size = 64  # keeps temporary memory bounded
+        ev_indices = np.empty(len(kls), dtype=np.int64)
+        hh_iw = np.ones(len(kls), dtype=np.float64)
+        for start in range(0, len(kls), chunk_size):
+            end = min(start + chunk_size, len(kls))
+            w_chunk = (
+                c_nom[start:end, None] * self.hh_weights[None, :, 0]
+                + c_kl0[start:end, None] * self.hh_weights[None, :, 1]
+                + c_kl2[start:end, None] * self.hh_weights[None, :, 2]
+            )
+            w_chunk = np.maximum(w_chunk, 0.0)
+            w_sums = w_chunk.sum(axis=1, keepdims=True)
+            # Guard against degenerate zero-sum weights
+            zero_mask = w_sums[:, 0] <= 0.0
+            if np.any(zero_mask):
+                w_chunk[zero_mask] = 1.0
+                w_sums[zero_mask] = float(n_events)
+            p_chunk = w_chunk / w_sums
+            u_chunk = u[start:end, None]
+            if self.hh_scores is not None:
+                ws_chunk = p_chunk * self.hh_scores[None, :]
+                ws_sums = ws_chunk.sum(axis=1, keepdims=True)
+                q_score = np.where(ws_sums > 0.0, ws_chunk / np.maximum(ws_sums, 1e-12), p_chunk)
+                q_chunk = 0.5 * p_chunk + 0.5 * q_score
+                cdf_chunk = np.cumsum(q_chunk, axis=1)
+                ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, n_events - 1)
+                row_ar = np.arange(end - start)
+                hh_iw[start:end] = p_chunk[row_ar, ev_sub] / np.maximum(q_chunk[row_ar, ev_sub], 1e-12)
+            else:
+                cdf_chunk = np.cumsum(p_chunk, axis=1)
+                ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, n_events - 1)
+            ev_indices[start:end] = ev_sub
+        return ev_indices, hh_iw
+
+    def _hh_indices_analytic(self, kls: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        """Same sampling as ``_hh_indices_reference`` without building any (slots x M_hh) array.
+
+        The HH weight is linear in the three basis columns, w_i(kl) = c(kl) . b_i, so the (unnormalised) prefix
+        sum of the clamped weights is ``c . P_j`` (P = cumulative sum of the basis columns, precomputed) plus a
+        relu correction over the few events whose weight can be negative (``_hh_neg``). With classifier IS,
+        q = 0.5 w/W + 0.5 w s/WS (W = sum w, WS = sum w s), whose CDF is likewise a combination of prefix sums
+        of the basis and of basis x score. The smallest j with CDF_j > u (== the reference's
+        ``(u >= cdf).sum()``) is found by a vectorised binary search, O(slots x log M_hh).
+
+        Equal to the reference up to float64 rounding of the CDF (~1e-13 relative), i.e. the selected index
+        differs only if u falls within ~1e-13 of a CDF boundary (probability ~1e-9 per batch). Returns ``None``
+        (caller uses the reference) when its assumptions do not hold: kl outside the validated range, or
+        degenerate weight sums.
+        """
+        lo_kl, hi_kl = self._hh_kl_range
+        n = len(kls)
+        n_events = self.hh_weights.shape[0]
+        if n == 0 or not (np.all(kls >= lo_kl) and np.all(kls <= hi_kl)):
+            return None
+        c = np.stack(hh_reweight_coefficients(kls), axis=1)  # (n, 3) float64
+        use_scores = self.hh_scores is not None
+        neg_idx = self._hh_neg
+        if len(neg_idx):
+            neg = np.maximum(-(c @ self.hh_weights[neg_idx].T), 0.0)  # (n, n_neg): relu(-w) of candidates
+            cum_neg = np.concatenate([np.zeros((n, 1)), np.cumsum(neg, axis=1)], axis=1)
+            w_tot = c @ self._hh_S + cum_neg[:, -1]
+            if use_scores:
+                cum_neg_s = np.concatenate(
+                    [np.zeros((n, 1)), np.cumsum(neg * self.hh_scores[neg_idx][None, :], axis=1)], axis=1
+                )
+                ws_tot = c @ self._hh_T + cum_neg_s[:, -1]
+        else:
+            w_tot = c @ self._hh_S
+            if use_scores:
+                ws_tot = c @ self._hh_T
+        if not (np.all(np.isfinite(w_tot)) and np.all(w_tot > 0.0)):
+            return None
+        if use_scores and not (np.all(np.isfinite(ws_tot)) and np.all(ws_tot > 1e-9 * w_tot)):
+            return None
+
+        lo = np.zeros(n, dtype=np.int64)
+        hi = np.full(n, n_events, dtype=np.int64)
+        rows = np.arange(n)
+        a = (0.5 if use_scores else 1.0) / w_tot
+        b = 0.5 / ws_tot if use_scores else None
+        for _ in range(int(np.ceil(np.log2(n_events + 1))) + 1):
+            mid = (lo + hi) >> 1
+            m = np.minimum(mid, n_events - 1)
+            pc = (c * self._hh_P[m]).sum(axis=1)
+            if len(neg_idx):
+                k = np.searchsorted(neg_idx, m, side="right")
+                pc = pc + cum_neg[rows, k]
+            cdf = a * pc
+            if use_scores:
+                qc = (c * self._hh_Q[m]).sum(axis=1)
+                if len(neg_idx):
+                    qc = qc + cum_neg_s[rows, k]
+                cdf = cdf + b * qc
+            above = cdf > u
+            active = lo < hi
+            hi = np.where(active & above, mid, hi)
+            lo = np.where(active & ~above, mid + 1, lo)
+        ev = np.minimum(lo, n_events - 1)
+        iw = np.ones(n, dtype=np.float64)
+        if use_scores:
+            w_i = np.maximum((c * self.hh_weights[ev]).sum(axis=1), 0.0)
+            p_i = w_i / w_tot
+            q_i = 0.5 * p_i + 0.5 * w_i * self.hh_scores[ev] / ws_tot
+            iw = p_i / np.maximum(q_i, 1e-12)
+        return ev, iw
+
     def sample_small_sets_batch(
         self,
         theta: np.ndarray,
@@ -483,20 +639,14 @@ class ProcessSampler:
 
         for idx, b in enumerate(self.backgrounds):
             if psi is not None and psi.values:
-                mults = np.array(
-                    [self.nuisance_model.process_rate_multiplier(b, psi.slice(i)) for i in range(batch_size)],
-                    dtype=np.float64,
-                )
+                mults = self.nuisance_model.rate_multipliers(b, psi, batch_size)
             else:
                 mults = 1.0
             yields[:, idx] = self.bkg_yields[b] * mults
 
         hh_y = self.hh_expected_yield(theta[:, 0], theta[:, 1])
         if psi is not None and psi.values:
-            hh_mults = np.array(
-                [self.nuisance_model.process_rate_multiplier(self.signal, psi.slice(i)) for i in range(batch_size)],
-                dtype=np.float64,
-            )
+            hh_mults = self.nuisance_model.rate_multipliers(self.signal, psi, batch_size)
             hh_y = hh_y * hh_mults
         yields[:, -1] = np.maximum(hh_y, 0.0)
 
@@ -541,44 +691,14 @@ class ProcessSampler:
         mask_hh = slot_valid & (proc_ids == hh_pid)
         hh_rows, hh_cols = np.nonzero(mask_hh)
         if len(hh_rows) > 0:
-            # Vectorize HH weight evaluation over unique batch rows needing HH events
             kls = theta[hh_rows, 1]
-            c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kls)
             hh_pool = self.split.processes[self.signal]
-            # Process in chunks to keep temporary memory bounded
-            chunk_size = 64
-            ev_indices = np.empty(len(hh_rows), dtype=np.int64)
-            hh_iw = np.ones(len(hh_rows), dtype=np.float64)
-            for start in range(0, len(hh_rows), chunk_size):
-                end = min(start + chunk_size, len(hh_rows))
-                w_chunk = (
-                    c_nom[start:end, None] * self.hh_weights[None, :, 0]
-                    + c_kl0[start:end, None] * self.hh_weights[None, :, 1]
-                    + c_kl2[start:end, None] * self.hh_weights[None, :, 2]
-                )
-                w_chunk = np.maximum(w_chunk, 0.0)
-                w_sums = w_chunk.sum(axis=1, keepdims=True)
-                # Guard against degenerate zero-sum weights
-                zero_mask = w_sums[:, 0] <= 0.0
-                if np.any(zero_mask):
-                    w_chunk[zero_mask] = 1.0
-                    w_sums[zero_mask] = float(hh_pool.num_events)
-                p_chunk = w_chunk / w_sums
-                if self.hh_scores is not None:
-                    ws_chunk = p_chunk * self.hh_scores[None, :]
-                    ws_sums = ws_chunk.sum(axis=1, keepdims=True)
-                    q_score = np.where(ws_sums > 0.0, ws_chunk / np.maximum(ws_sums, 1e-12), p_chunk)
-                    q_chunk = 0.5 * p_chunk + 0.5 * q_score
-                    cdf_chunk = np.cumsum(q_chunk, axis=1)
-                    u_chunk = rng.uniform(0.0, 1.0, size=(end - start, 1))
-                    ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, hh_pool.num_events - 1)
-                    row_ar = np.arange(end - start)
-                    hh_iw[start:end] = p_chunk[row_ar, ev_sub] / np.maximum(q_chunk[row_ar, ev_sub], 1e-12)
-                else:
-                    cdf_chunk = np.cumsum(p_chunk, axis=1)
-                    u_chunk = rng.uniform(0.0, 1.0, size=(end - start, 1))
-                    ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, hh_pool.num_events - 1)
-                ev_indices[start:end] = ev_sub
+            # One flat uniform draw: consumes the rng stream exactly like per-chunk (chunk, 1) draws.
+            u_hh = rng.uniform(0.0, 1.0, size=len(hh_rows))
+            res = self._hh_indices_analytic(kls, u_hh) if self.hh_analytic else None
+            if res is None:  # analytic path not applicable (degenerate weights / kl out of validated range)
+                res = self._hh_indices_reference(kls, u_hh)
+            ev_indices, hh_iw = res
 
             out_jets[hh_rows, hh_cols] = hh_pool.jet_features[ev_indices]
             out_jmask[hh_rows, hh_cols] = hh_pool.jet_mask[ev_indices]
@@ -625,20 +745,14 @@ class ProcessSampler:
         bkg_yields_mat = np.empty((batch_size, len(self.backgrounds)), dtype=np.float64)
         for idx, b in enumerate(self.backgrounds):
             if psi is not None and psi.values:
-                mults = np.array(
-                    [self.nuisance_model.process_rate_multiplier(b, psi.slice(i)) for i in range(batch_size)],
-                    dtype=np.float64,
-                )
+                mults = self.nuisance_model.rate_multipliers(b, psi, batch_size)
             else:
                 mults = 1.0
             bkg_yields_mat[:, idx] = self.bkg_yields[b] * mults
 
         hh_y = self.hh_expected_yield(theta[:, 0], theta[:, 1])
         if psi is not None and psi.values:
-            hh_mults = np.array(
-                [self.nuisance_model.process_rate_multiplier(self.signal, psi.slice(i)) for i in range(batch_size)],
-                dtype=np.float64,
-            )
+            hh_mults = self.nuisance_model.rate_multipliers(self.signal, psi, batch_size)
         else:
             hh_mults = np.ones(batch_size, dtype=np.float64)
         hh_y = hh_y * hh_mults

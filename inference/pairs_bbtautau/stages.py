@@ -267,25 +267,28 @@ def train_stage1(
                 jf, jm, ef, iw = train_sampler.sample_small_sets_importance_weighted(
                     theta_np, sizes, rng_train, psi=psi
                 )
-                iw_t = iw.to(device)
+                iw_t = iw.to(device, non_blocking=True)
             elif event_scores is not None:
                 jf, jm, ef, iw = train_sampler.sample_small_sets_batch(
                     theta_np, sizes, rng_train, psi=psi, return_is_weights=True
                 )
-                iw_t = iw.to(device)
+                iw_t = iw.to(device, non_blocking=True)
             else:
                 jf, jm, ef = train_sampler.sample_small_sets_batch(theta_np, sizes, rng_train, psi=psi)
                 iw_t = None
             em = torch.arange(m_max)[None, :] < torch.from_numpy(sizes)[:, None]
 
-            th_t = torch.from_numpy(theta_np).to(device)
-            jf = jf.to(device)
-            jm = jm.to(device)
-            ef = ef.to(device)
-            em = em.to(device)
+            # Asynchronous host->device copies (pageable memory: values are staged at call time, so this is
+            # exact). The host tensors stay referenced (jf, jm, ef, em, theta_np, iw) until the next
+            # iteration, after ``loss.item()`` has synchronised the step.
+            th_t = torch.from_numpy(theta_np).to(device, non_blocking=True)
+            jf_d = jf.to(device, non_blocking=True)
+            jm_d = jm.to(device, non_blocking=True)
+            ef_d = ef.to(device, non_blocking=True)
+            em_d = em.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            t_bar, counts = model.aggregate_sets(jf, jm, ef, em)
+            t_bar, counts = model.aggregate_sets(jf_d, jm_d, ef_d, em_d)
             nll_vec = model.nll_from_aggregates(th_t, t_bar, counts)
             loss = (iw_t * nll_vec).mean() if iw_t is not None else nll_vec.mean()
             loss.backward()

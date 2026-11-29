@@ -325,6 +325,94 @@ def test_split_k_sampler_matches_dense_same_seed():
     assert int(outs[0][2].sum()) > 0
 
 
+def _synthetic_small_set_split(n_hh=300, negative_events=(3, 41)):
+    """Tiny split for Stage-1 sampler tests; a couple of HH events get a negative kl-interpolated weight."""
+    from types import SimpleNamespace
+
+    rng0 = np.random.default_rng(17)
+
+    def pool(n, w):
+        return SimpleNamespace(
+            num_events=n,
+            weights=w,
+            jet_features=rng0.normal(size=(n, 4, 3)).astype(np.float32),
+            jet_mask=rng0.uniform(size=(n, 4)) < 0.7,
+            evt_features=rng0.normal(size=(n, 5)).astype(np.float32),
+        )
+
+    w_hh = rng0.uniform(0.001, 0.05, size=(n_hh, 3))
+    for i in negative_events:
+        w_hh[i] = (0.001, 0.05, 0.001)  # c_nom*w0 + c_kl0*w1 + c_kl2*w2 < 0 at some kl (e.g. kl ~ 3)
+    top_w = np.concatenate([np.full(400, 0.1), rng0.uniform(0.01, 0.2, size=200)])[:, None]
+    return SimpleNamespace(
+        backgrounds=("top", "dy"),
+        signal="HH",
+        processes={"top": pool(600, top_w), "dy": pool(77, np.full((77, 1), 0.5)), "HH": pool(n_hh, w_hh)},
+    )
+
+
+@pytest.mark.parametrize("with_scores", [True, False])
+def test_analytic_hh_sampler_matches_cdf_reference_same_seed(with_scores):
+    """The prefix-sum + binary-search HH sampler picks the same events / IS weights / RNG state as the dense CDF."""
+    from pairs_bbtautau.physics import build_nuisance_model
+    from pairs_bbtautau.config import NuisanceConfig
+
+    split = _synthetic_small_set_split()
+    rs = np.random.default_rng(3)
+    scores = {n: rs.uniform(0.0, 1.0, p.num_events) for n, p in split.processes.items()} if with_scores else None
+    nuis = build_nuisance_model(NuisanceConfig(mode="norm", log_sigmas={"top": 0.5, "dy": 0.5, "HH": 0.06}))
+    ps = ProcessSampler(split, nuisance_model=nuis, hh_k_factor=3.0, event_scores=scores)
+    assert len(ps._hh_neg) >= 2  # the negative-weight events are in the candidate set
+    prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=150.0, kl_min=-5.0, kl_max=10.0))
+    n_hh_slots = 0
+    for seed in range(8):
+        outs = []
+        for analytic in (False, True):
+            ps.hh_analytic = analytic
+            rng = np.random.default_rng(seed)
+            theta = prior.sample(128, rng)
+            sizes = np.where(rng.uniform(size=128) < 0.9, 2, 1)
+            psi = nuis.sample_prior(128, rng)
+            out = ps.sample_small_sets_batch(theta, sizes, rng, psi=psi, return_is_weights=True)
+            outs.append((out, rng.uniform()))
+        (ref, nxt_ref), (new, nxt_new) = outs
+        for a, b in zip(ref, new):
+            assert torch.equal(a, b)
+        assert nxt_ref == nxt_new  # identical RNG consumption
+        n_hh_slots += int((ref[0] != 0).any(dim=(2, 3)).sum())
+    assert n_hh_slots > 100
+
+    # direct comparison at extreme kl (where the negative events matter) and fallback outside the validated range
+    ps.hh_analytic = True
+    kls = np.concatenate([np.linspace(-20.0, 20.0, 41), np.full(20, 1.5), np.full(20, 3.0)])
+    u = np.random.default_rng(1).uniform(size=len(kls))
+    ev_a, iw_a = ps._hh_indices_analytic(kls, u)
+    ev_r, iw_r = ps._hh_indices_reference(kls, u)
+    assert np.array_equal(ev_a, ev_r)
+    np.testing.assert_allclose(iw_a, iw_r, rtol=1e-12, atol=0.0)
+    assert ps._hh_indices_analytic(np.array([25.0]), np.array([0.5])) is None
+
+
+def test_vectorised_rate_multipliers_match_per_set_loop():
+    from pairs_bbtautau.config import NuisanceConfig
+    from pairs_bbtautau.physics import NuisanceModel, StatOnlyNuisanceModel, build_nuisance_model
+
+    rng = np.random.default_rng(2)
+    for cfg in (
+        NuisanceConfig(mode="norm", log_sigmas={"top": 0.5, "HH": 0.06}),
+        NuisanceConfig(mode="norm_shape", log_sigmas={"top": 0.5, "HH": 0.06}),
+    ):
+        nuis = build_nuisance_model(cfg)
+        psi = nuis.sample_prior(37, rng)
+        for proc in ("top", "HH", "not_a_process"):
+            vec = nuis.rate_multipliers(proc, psi, 37)
+            loop = np.array([nuis.process_rate_multiplier(proc, psi.slice(i)) for i in range(37)])
+            assert vec.dtype == np.float64 and np.array_equal(vec, loop)
+            assert np.array_equal(vec, NuisanceModel.rate_multipliers(nuis, proc, psi, 37))
+    stat = StatOnlyNuisanceModel()
+    assert np.array_equal(stat.rate_multipliers("top", stat.sample_prior(5, rng), 5), np.ones(5))
+
+
 def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path):
     # Synthetic miniature 2-process dataset to test Stage 1 -> Stage 2 -> Stage 3 -> Eval
     rng = np.random.default_rng(99)
