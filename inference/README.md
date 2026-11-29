@@ -126,22 +126,23 @@ uv run python run_pipeline.py --stage stage3 --stage3-epochs 120
 # Evaluate a trained Stage 3 checkpoint (needs outputs/checkpoints/stage3_best.pt and stage2_cache/agg_test.pt)
 uv run python run_pipeline.py --stage eval
 
-# Current production run (norm nuisances, l=256, Stage 1 mu<=150 + NominalClassifier IS)
+# Settled production run (norm nuisances, l=256, Stage 1 mu<=150 + NominalClassifier IS, 95% N=2, ~25 min Stage 1)
 uv run python run_pipeline.py --stage all \
   --nuisances norm --k-factor 3.0 --embed-dim 256 \
   --no-stage1-iw --stage1-mu-max 150 --stage1-clf-is \
+  --stage1-n2-frac 0.95 --stage1-epochs 60 --stage1-batches 200 --stage1-patience 25 \
   --stage2-mc-bootstrap --device mps \
-  --output-dir outputs/norm_k3_l256_mu150_clf_is
+  --output-dir outputs/norm_k3_l256_mu150_clf_is_n2_95
 
 # Cheap Stage 1 embedding sufficiency check (~20s on MPS): raw oracle vs frozen t_omega(x) ln(p_s/p_b)
 # (embed_dim / k_factor are read from config.json next to the checkpoint)
 uv run python check_llr_embedding.py --device mps \
-  --checkpoint outputs/norm_k3_l256_mu150_clf_is/checkpoints/stage1_best.pt \
-  --output-dir outputs/norm_k3_l256_mu150_clf_is
+  --checkpoint outputs/norm_k3_l256_mu150_clf_is_n2_95/checkpoints/stage1_best.pt \
+  --output-dir outputs/norm_k3_l256_mu150_clf_is_n2_95
 
 # Reference/oracle benchmarks on the same test sets (add --with-nre-oracle for the N=1 NRE oracle);
 # lumi/k-factor/embed-dim come from <output-dir>/checkpoints/config.json
-uv run python run_benchmarks.py --output-dir outputs/norm_k3_l256_mu150_clf_is
+uv run python run_benchmarks.py --output-dir outputs/norm_k3_l256_mu150_clf_is_n2_95
 
 # Embedding-dimension sweep
 uv run python scan_embed_dim.py --embed-dims 8 16 32 64 --seeds 123 124
