@@ -527,30 +527,21 @@ class PairsModel(nn.Module):
             jet_feats: (B, N_max, J, F_jet); jet_mask: (B, N_max, J); evt_feats: (B, N_max, F_evt);
             evt_mask: (B, N_max) bool, True for real (non-padding) events.
 
-        Only evaluates the embedder on valid events to avoid wasted compute and padded-slot
-        artifacts. Returns ``(T_bar (B, l), N (B,))``; T_bar is zero for N = 0.
+        The embedder is evaluated at fixed shape on all B x N_max slots (no boolean-mask gather, so no
+        host sync / dynamic shapes); padded slots are zeroed with ``torch.where`` (not a multiply, so a
+        non-finite padded embedding can never leak) before the sum. Exact because the embedder has no
+        cross-event interaction (attention is over the jets of one event only). Returns
+        ``(T_bar (B, l), N (B,))``; T_bar is zero for N = 0.
         """
         batch_size, max_n = evt_mask.shape
         counts = evt_mask.sum(dim=1)
-        valid_flat = evt_mask.reshape(-1)
-        t_bar = torch.zeros(batch_size, self.cfg.embed_dim, dtype=jet_feats.dtype, device=jet_feats.device)
-        if not bool(valid_flat.any()):
-            return t_bar, counts
-
-        jf_valid = jet_feats.reshape(-1, jet_feats.shape[2], jet_feats.shape[3])[valid_flat]
-        jm_valid = jet_mask.reshape(-1, jet_mask.shape[2])[valid_flat]
-        ef_valid = evt_feats.reshape(-1, evt_feats.shape[2])[valid_flat]
-        emb_valid = self.embedder(jf_valid, jm_valid, ef_valid)
-
-        emb_grid = torch.zeros(
-            batch_size * max_n,
-            self.cfg.embed_dim,
-            dtype=emb_valid.dtype,
-            device=emb_valid.device,
-        )
-        emb_grid[valid_flat] = emb_valid
-        emb_grid = emb_grid.view(batch_size, max_n, self.cfg.embed_dim)
-        t_bar = emb_grid.sum(dim=1) / counts.clamp(min=1).unsqueeze(-1).to(emb_grid.dtype)
+        emb = self.embedder(
+            jet_feats.reshape(-1, jet_feats.shape[2], jet_feats.shape[3]),
+            jet_mask.reshape(-1, jet_mask.shape[2]),
+            evt_feats.reshape(-1, evt_feats.shape[2]),
+        ).view(batch_size, max_n, self.cfg.embed_dim)
+        emb = torch.where(evt_mask.unsqueeze(-1), emb, torch.zeros((), dtype=emb.dtype, device=emb.device))
+        t_bar = emb.sum(dim=1) / counts.clamp(min=1).unsqueeze(-1).to(emb.dtype)
         return t_bar, counts
 
     def standardize_theta(self, theta_phys: torch.Tensor) -> torch.Tensor:

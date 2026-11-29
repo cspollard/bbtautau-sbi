@@ -431,7 +431,7 @@ def run_stage2(
     ``stage2_mc_bootstrap`` the train sets use Poisson(1) MC-weight bootstrap. If the nuisance
     model has shape nuisances, a +/-1 sigma JES/TES embedding basis is precomputed.
 
-    Writes ``stage2_cache/{event_embeddings,agg_train,agg_val,agg_test,agg_benchmarks}.pt`` and
+    Writes ``stage2_cache/{agg_train,agg_val,agg_test,agg_benchmarks}.pt`` (per-event embeddings are not saved) and
     returns ``{"train", "val", "test", "benchmarks", "_train_agg_sampler"}`` where each aggregate dict
     holds ``theta (n,2)``, ``T_bar (n,l)``, ``N`` and ``N_hh``; ``_train_agg_sampler`` is the
     ``VectorizedAggregateSampler`` used for on-the-fly Stage 3 training.
@@ -446,7 +446,9 @@ def run_stage2(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     all_embeddings: dict[str, dict[str, np.ndarray]] = {}
-    for split_name in ("train_s1", "train_s3", "val", "test"):
+    # train_s1 (Stage 1's own pool) is never aggregated, so it is not embedded; the embeddings are kept in
+    # memory only (a 3+ GB event_embeddings.pt used to be written here, but nothing reads it).
+    for split_name in ("train_s3", "val", "test"):
         if split_name not in splits:
             continue
         all_embeddings[split_name] = _embed_split(
@@ -455,7 +457,6 @@ def run_stage2(
             batch_size=tcfg.stage2_embed_batch_size,
             device=device,
         )
-    torch.save(all_embeddings, cache_dir / "event_embeddings.pt")
 
     split_map = {
         "train": ("train_s3", tcfg.stage2_n_train_sets),

@@ -18,7 +18,7 @@ from pairs_bbtautau.metrics import (
     evaluate_stage3_model,
 )
 from pairs_bbtautau.models import ConditionalSplineFlow2D, PairsModel, _rational_quadratic_spline
-from pairs_bbtautau.physics import ProcessSampler, UniformPrior2D, compute_hh_weights
+from pairs_bbtautau.physics import ProcessSampler, UniformPrior2D, VectorizedAggregateSampler, compute_hh_weights
 from pairs_bbtautau.stages import load_checkpoint, run_stage2, save_checkpoint, train_stage1, train_stage3
 
 
@@ -255,6 +255,74 @@ def test_pairs_model_invariances_and_n0_edge_case():
     perm_n = torch.tensor([2, 0, 1])
     t_bar_nperm, _ = model.aggregate_sets(jf[:, perm_n], jm[:, perm_n], ef[:, perm_n], em[:, perm_n])
     torch.testing.assert_close(t_bar, t_bar_nperm, atol=1e-5, rtol=1e-5)
+
+
+def test_aggregate_sets_fixed_shape_matches_per_event_reference():
+    """Fixed-shape masked mean equals embedding each valid event separately and averaging, and
+    non-finite padded slots (NaN/inf features) do not leak into T_bar."""
+    torch.manual_seed(3)
+    cfg = ModelConfig(embed_dim=8, jet_hidden_dim=16, jet_num_heads=2, jet_num_layers=1, event_hidden_dim=16, event_num_blocks=1)
+    model = PairsModel(11, 16, torch.tensor([5.0, 2.5]), torch.tensor([2.9, 4.3]), cfg)
+    model.eval()
+    b, max_n, j = 5, 4, 6
+    jf = torch.randn(b, max_n, j, 11)
+    jm = torch.rand(b, max_n, j) < 0.6
+    jm[..., 0] = True
+    ef = torch.randn(b, max_n, 16)
+    sizes = torch.tensor([4, 1, 2, 0, 3])
+    em = torch.arange(max_n)[None, :] < sizes[:, None]
+    with torch.no_grad():
+        ref = torch.zeros(b, 8)
+        for i in range(b):
+            n = int(sizes[i])
+            if n:
+                ref[i] = model.embedder(jf[i, :n], jm[i, :n], ef[i, :n]).mean(dim=0)
+        t_bar, counts = model.aggregate_sets(jf, jm, ef, em)
+        assert torch.equal(counts, sizes)
+        torch.testing.assert_close(t_bar, ref, atol=1e-5, rtol=1e-5)
+        jf_bad, ef_bad = jf.clone(), ef.clone()
+        jf_bad[~em] = float("nan")
+        ef_bad[~em] = float("inf")
+        t_bar_bad, _ = model.aggregate_sets(jf_bad, jm, ef_bad, em)
+        assert torch.isfinite(t_bar_bad).all()
+        torch.testing.assert_close(t_bar_bad, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_split_k_sampler_matches_dense_same_seed():
+    """Split-K aggregate sampling consumes the same RNG as the dense product: identical N, N_hh and
+    thetas, and T_bar equal up to fp32 summation order (pool sizes deliberately not multiples of S)."""
+    from types import SimpleNamespace
+
+    rng0 = np.random.default_rng(5)
+
+    def pool(n, w):
+        return SimpleNamespace(
+            num_events=n,
+            weights=np.full((n, 1), w) if w is not None else rng0.uniform(0.0, 0.05, size=(n, 3)),
+        )
+
+    split = SimpleNamespace(
+        backgrounds=("top", "dy"),
+        signal="HH",
+        processes={"top": pool(1003, 0.1), "dy": pool(77, 0.5), "HH": pool(45, None)},
+    )
+    ps = ProcessSampler(split)
+    prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=5.0, kl_min=-2.0, kl_max=4.0))
+    emb = {n: rng0.normal(size=(split.processes[n].num_events, 6)).astype(np.float32) for n in split.processes}
+    outs = []
+    for split_k in (1, 32, 7):  # 1 = dense (single block)
+        smp = VectorizedAggregateSampler.__new__(VectorizedAggregateSampler)
+        smp.split_k = split_k
+        VectorizedAggregateSampler.__init__(smp, ps, embeddings=emb, device=torch.device("cpu"))
+        smp.max_chunk = 16
+        torch.manual_seed(11)
+        outs.append(smp.sample_batch(40, prior, np.random.default_rng(11), mc_bootstrap=True))
+    for o in outs[1:]:
+        assert torch.equal(o[0], outs[0][0])
+        assert torch.equal(o[2], outs[0][2])
+        assert torch.equal(o[3], outs[0][3])
+        torch.testing.assert_close(o[1], outs[0][1], atol=1e-4, rtol=1e-4)
+    assert int(outs[0][2].sum()) > 0
 
 
 def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path):

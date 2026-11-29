@@ -24,7 +24,7 @@ a CSV changes, so delete it after regenerating inputs.
 Outputs (under ``--output-dir``, default ``inference/outputs``):
   checkpoints/stage{1,3}_best.pt + checkpoints/config.json (read by the other scripts, so
   lumi / k-factor / embed-dim / nuisances need not be repeated), stage2_cache/
-  (event_embeddings.pt, agg_{train,val,test,benchmarks}.pt), metrics.json
+  (agg_{train,val,test,benchmarks}.pt), metrics.json
   (test NLL, MAE/RMAE, ACAUC), and figs/ (yields_vs_kl, stage{1,3}_loss, predicted_vs_true,
   calibration_acauc, posterior_sm, posterior_contours_grid).
 

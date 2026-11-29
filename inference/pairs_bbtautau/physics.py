@@ -877,6 +877,37 @@ class VectorizedAggregateSampler:
 
         self.sig_hh_w = torch.from_numpy(self.ps.hh_weights.astype(np.float32)).to(self.device)
 
+        # Split-K layout of every embedding table (zero-padded to a multiple of S rows, built once). Only the
+        # *count matrix* and these copies are padded; Poisson draws use the unpadded rates, so the RNG stream
+        # is identical to the dense implementation.
+        self.split_k = int(getattr(self, "split_k", 32))
+        for b in self.ps.backgrounds:
+            self.bkg_emb[b] = self._pad_split_k(self.bkg_emb[b])
+        self.sig_emb = self._pad_split_k(self.sig_emb)
+
+    def _pad_split_k(self, emb: torch.Tensor) -> torch.Tensor:
+        """Zero-pad rows to a multiple of ``min(split_k, n)`` (the block count used by ``_splitk_matmul``)."""
+        n = emb.shape[0]
+        s = min(self.split_k, max(n, 1))
+        pad = (-n) % s
+        if pad:
+            emb = torch.cat([emb, emb.new_zeros(pad, emb.shape[1])])
+        return emb
+
+    def _splitk_matmul(self, k: torch.Tensor, emb_pad: torch.Tensor) -> torch.Tensor:
+        """``k @ emb`` for counts k (B, K) and the padded table from ``_pad_split_k`` as a batched split-K product.
+
+        The dense (B, K) @ (K, l) matmul with K ~ 3e5 is very slow on MPS; splitting K into S blocks, a bmm
+        and a sum over blocks is ~8x faster. Equal to the dense product up to fp32 summation order.
+        """
+        n_rows, k_pad = k.shape[1], emb_pad.shape[0]
+        s = min(self.split_k, max(n_rows, 1))
+        if k_pad != n_rows:
+            k = torch.nn.functional.pad(k, (0, k_pad - n_rows))
+        b = k.shape[0]
+        k3 = k.view(b, s, k_pad // s).transpose(0, 1)
+        return torch.bmm(k3, emb_pad.view(s, k_pad // s, -1)).sum(0)
+
     @torch.no_grad()
     def sample_batch(
         self,
@@ -957,7 +988,7 @@ class VectorizedAggregateSampler:
                 rates = rates * torch.poisson(torch.ones_like(rates))
             k = torch.poisson(rates.clamp(min=0.0))
             n_tot = n_tot + k.sum(dim=1).long()
-            proj = k @ self.bkg_emb[b]
+            proj = self._splitk_matmul(k, self.bkg_emb[b])
             if self.has_shape:
                 d = self.embed_dim
                 sum_emb = sum_emb + proj[:, :d] + d_jes.unsqueeze(1) * proj[:, d : 2 * d] + d_tes.unsqueeze(1) * proj[:, 2 * d :]
@@ -984,7 +1015,7 @@ class VectorizedAggregateSampler:
         k_s = torch.poisson(rates_s.clamp(min=0.0))
         n_hh = k_s.sum(dim=1).long()
         n_tot = n_tot + n_hh
-        proj_s = k_s @ self.sig_emb
+        proj_s = self._splitk_matmul(k_s, self.sig_emb)
         if self.has_shape:
             d = self.embed_dim
             sum_emb = sum_emb + proj_s[:, :d] + d_jes.unsqueeze(1) * proj_s[:, d : 2 * d] + d_tes.unsqueeze(1) * proj_s[:, 2 * d :]
