@@ -44,6 +44,19 @@ The shifted points are top ±1σ, DYbb ±1σ, and top +1σ with DYbb −1σ, wit
   - This fits the probe result in the next section: the embedding learned ln(1+p_s/p_b) with the classifier's class-balanced weighting. That function is the right one when s/b is large. Stage 1 sees large s/b, because it samples μ up to 150.
   - At μ≈1 the optimal per-event function is ln(1 + μ·(s/b)·r), whose curvature is different. A mean-pooled embedding cannot re-weight events after the fact.
   - **Hypothesis (untested):** Stage 1's widened μ range makes the learned statistic suboptimal near μ=1. A Stage 1 μ range closer to the target prior, or ℓ large enough to span ln(1+c·r) for several c, should close the gap.
+**Plots** (local only, because `outputs/` is git-ignored):
+- [Z0 against nuisance point](inference/outputs/prod_s23/z0_comparison/z0_vs_nuisance.png)
+- [PAIRS vs binned classifier](inference/outputs/prod_s23/binned_classifier/figs/pairs_vs_binned.png)
+- [benchmark comparison](inference/outputs/prod_s23/figs/benchmark_comparison.png)
+- [ACAUC calibration](inference/outputs/prod_s23/figs/calibration_acauc.png)
+- [SM posterior](inference/outputs/prod_s23/figs/posterior_sm.png)
+- [posterior contours](inference/outputs/prod_s23/figs/posterior_contours_grid.png)
+- [predicted vs true](inference/outputs/prod_s23/figs/predicted_vs_true.png)
+- [Stage 1 loss](inference/outputs/prod_s23/figs/stage1_loss.png)
+- [Stage 3 loss](inference/outputs/prod_s23/figs/stage3_loss.png)
+- [LLR oracle vs embedding](inference/outputs/prod_s23/figs/llr_oracle_vs_embedding.png)
+- [yields vs κλ](inference/outputs/prod_s23/figs/yields_vs_kl.png)
+
 - **PAIRS q0 at μ=0** does not look like the boundary leak suspected for the default run: the null false-positive rate is nominal (2.2% at Z>2).
 
 ## 2026-11-29: the Stage 1 embedding matches the classifier statistic
@@ -75,6 +88,8 @@ Stage 1 validation NLL was 7.660, against 7.719 for the prior.
   - an MLP probe reaches AUC 0.972;
   - the linear probe's Pearson correlation with the classifier logit is 0.936.
 
+**Plot** (local only): [LLR oracle vs embedding](inference/outputs/norm_k3_l256_mu150_clf_is_n2_95/figs/llr_oracle_vs_embedding.png).
+
 **Conclusion.** With classifier importance sampling and almost all Stage 1 sets at N=2, the embedder learns (up to an affine map) the optimal per-event signal-vs-background statistic at the nominal point. The default Stage 1 settings do not.
 
 ## 2026-11-29: PAIRS vs a binned classifier fit, default settings
@@ -91,6 +106,8 @@ The prior NLL is 5.011.
 - **Stage 1 barely trained.** Its validation NLL was 5.018 against 5.011 for the prior. So the default PAIRS run is a weak baseline, and the binned fit beating it is expected.
 - **PAIRS Z0 ≈ 0.** The leading hypothesis is that the flow's density spills over the μ=0 boundary, giving q0 ≈ 1.5 for both null and SM sets. This has not been tested.
 - **Binned Z0 tails.** The binned fit's lower Z0 tail is odd: its 16th percentile is −3.29, because many sets tie at q0 = 0.
+
+**Plots** (local only): [PAIRS vs binned classifier](inference/outputs/default/binned_classifier/figs/pairs_vs_binned.png), [ACAUC calibration](inference/outputs/default/figs/calibration_acauc.png), [SM posterior](inference/outputs/default/figs/posterior_sm.png), [Stage 1 loss](inference/outputs/default/figs/stage1_loss.png), [Stage 3 loss](inference/outputs/default/figs/stage3_loss.png).
 
 **Takeaway.** Use the production settings above for any PAIRS comparison. The defaults are not representative.
 

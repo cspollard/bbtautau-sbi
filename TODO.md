@@ -27,6 +27,14 @@ TODOs
   many events (~8× less work at N ≈ 7.7e4); (b) vectorise the per-set Python loop over
   nuisance rate multipliers; (c) fewer on-the-fly batches per epoch, mixed with cached
   sets. Time sampling against the training step first.
+- test whether the widened Stage 1 μ range costs discovery power. In `outputs/prod_s23`, PAIRS
+  reaches Z0 ≈ 1.08 at the SM against ≈ 2.0 for the binned classifier fit, matching the
+  linear probe and S_raw = Σ ln(1+p_s/p_b) (≈ 0.93) rather than the yield-weighted S (1.56).
+  See FINDINGS.md. Hypothesis: with `--stage1-mu-max 150`, the embedding learns the per-event
+  function that is optimal at large s/b, and mean pooling cannot re-weight events for μ ≈ 1.
+  Retrain Stage 1 with a μ range closer to the target prior (e.g. 10–30, possibly with
+  classifier IS for signal content), then rerun `--stage from_stage2` and
+  `run_z0_comparison.py`. Also try a larger ℓ.
 - establish the κλ case for PAIRS. The per-event sufficient statistic for (μ, κλ) is
   ~3-dimensional: p_s(x|κλ) = Σ_j c_j(κλ) f_j(x) over the κλ = 1, 0, 2 basis, so at small
   s/b the set statistic is Σ_i f_j(x_i)/b(x_i) for each j. A nominal 1D classifier keeps only one
