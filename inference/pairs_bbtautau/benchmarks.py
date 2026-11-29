@@ -729,7 +729,7 @@ def train_nominal_classifier(
 
 
 class BinnedClassifierNuisanceModel:
-    """1D binned Poisson likelihood over nominal ln(p_s/p_b) with nuisance marginalization."""
+    """1D binned Poisson likelihood over ln(1 + s/b) with nuisance marginalization."""
 
     def __init__(
         self,
@@ -749,27 +749,24 @@ class BinnedClassifierNuisanceModel:
         self.device = device
         self.eps = eps
 
+        s_tot = max(float(template_sampler.hh_weights[:, 0].sum()), 1e-12)
+        b_tot = max(float(sum(template_sampler.bkg_yields.values())), 1e-12)
+        self.s_over_b_norm = s_tot / b_tot
+
         split = template_sampler.split
         sig_pool = split.processes[template_sampler.signal]
-        sig_scores = classifier.score_arrays(
-            sig_pool.jet_features, sig_pool.jet_mask, sig_pool.evt_features, device=device
+        sig_scores = self.transform_scores(
+            classifier.score_arrays(
+                sig_pool.jet_features, sig_pool.jet_mask, sig_pool.evt_features, device=device
+            )
         )
-        bkg_scores = np.concatenate(
-            [
-                classifier.score_arrays(
-                    split.processes[b].jet_features,
-                    split.processes[b].jet_mask,
-                    split.processes[b].evt_features,
-                    device=device,
-                )
-                for b in template_sampler.backgrounds
-            ]
-        )
-        all_scores = np.concatenate([sig_scores, bkg_scores])
-        q_edges = np.quantile(all_scores, np.linspace(0.0, 1.0, n_bins + 1))
-        q_edges[0] = -np.inf
-        q_edges[-1] = np.inf
-        self.bin_edges = np.unique(q_edges)
+        u_hi = float(np.quantile(sig_scores, 0.98)) if len(sig_scores) > 0 else 1.0
+        if u_hi <= 1e-12:
+            u_hi = max(float(sig_scores.max()), 1e-3) if len(sig_scores) > 0 else 1.0
+        edges = np.linspace(0.0, u_hi, n_bins + 1, dtype=np.float64)
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+        self.bin_edges = np.unique(edges)
         self.n_bins = len(self.bin_edges) - 1
 
         rng = np.random.default_rng(seed)
@@ -777,17 +774,19 @@ class BinnedClassifierNuisanceModel:
         has_shape = nuisance_model.has_shape_nuisances()
 
         # Precompute nominal templates once if shape nuisances are inactive
-        nom_bkg = {
-            b: np.histogram(
+        nom_bkg_scores = {
+            b: self.transform_scores(
                 classifier.score_arrays(
                     split.processes[b].jet_features,
                     split.processes[b].jet_mask,
                     split.processes[b].evt_features,
                     device=device,
-                ),
-                bins=self.bin_edges,
-                weights=split.processes[b].weights[:, 0],
-            )[0]
+                )
+            )
+            for b in template_sampler.backgrounds
+        }
+        nom_bkg = {
+            b: np.histogram(nom_bkg_scores[b], bins=self.bin_edges, weights=split.processes[b].weights[:, 0])[0]
             for b in template_sampler.backgrounds
         }
         nom_hh = np.stack(
@@ -805,12 +804,7 @@ class BinnedClassifierNuisanceModel:
 
         nom_bkg_w2 = {
             b: np.histogram(
-                classifier.score_arrays(
-                    split.processes[b].jet_features,
-                    split.processes[b].jet_mask,
-                    split.processes[b].evt_features,
-                    device=device,
-                ),
+                nom_bkg_scores[b],
                 bins=self.bin_edges,
                 weights=split.processes[b].weights[:, 0] ** 2,
             )[0]
@@ -837,13 +831,13 @@ class BinnedClassifierNuisanceModel:
                     pool = split.processes[b]
                     shifted = apply_shape_nuisance_to_raw_jets(pool.raw_jets, pool.jet_mask, jes, tes, jer, rng=rng)
                     jf, ef, pass_w = featurize_raw_jets(shifted, pool.jet_mask, feature_stats)
-                    sc = classifier.score_arrays(jf, pool.jet_mask, ef, device=device)
+                    sc = self.transform_scores(classifier.score_arrays(jf, pool.jet_mask, ef, device=device))
                     w = pool.weights[:, 0] * pass_w * nuisance_model.process_rate_multiplier(b, psi_r)
                     self.bkg_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w)[0]
                     self.bkg_w2_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w**2)[0]
                 shifted_s = apply_shape_nuisance_to_raw_jets(sig_pool.raw_jets, sig_pool.jet_mask, jes, tes, jer, rng=rng)
                 jf_s, ef_s, pass_ws = featurize_raw_jets(shifted_s, sig_pool.jet_mask, feature_stats)
-                sc_s = classifier.score_arrays(jf_s, sig_pool.jet_mask, ef_s, device=device)
+                sc_s = self.transform_scores(classifier.score_arrays(jf_s, sig_pool.jet_mask, ef_s, device=device))
                 s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
                 w_sig = template_sampler.hh_weights * (pass_ws * s_mult)[:, None]
                 for c in range(3):
@@ -861,6 +855,11 @@ class BinnedClassifierNuisanceModel:
                 s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
                 self.hh_templates[r] = nom_hh * s_mult
                 self.hh_w2_templates[r] = nom_hh_w2 * (s_mult**2)
+
+    def transform_scores(self, logits: np.ndarray) -> np.ndarray:
+        """Map raw 50-50 classifier logits ln(p_s/p_b) to ln(1 + (S_tot/B_tot) * exp(logit))."""
+        z = np.clip(np.asarray(logits, dtype=np.float64), -30.0, 30.0)
+        return np.log1p(self.s_over_b_norm * np.exp(z))
 
     def log_likelihood_grid(
         self,

@@ -729,7 +729,7 @@ def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
     test_pool = splits["test"].processes["top"]
     shifted = apply_shape_nuisance_to_raw_jets(test_pool.raw_jets, test_pool.jet_mask, 1.03, 0.97, 0.05, rng=rng)
     jf, ef, _ = featurize_raw_jets(shifted, test_pool.jet_mask, fstats)
-    sc = clf.score_arrays(jf, test_pool.jet_mask, ef, device=dev)
+    sc = binned.transform_scores(clf.score_arrays(jf, test_pool.jet_mask, ef, device=dev))
     obs_hist = np.histogram(sc, bins=binned.bin_edges, weights=test_pool.weights[:, 0] * 1.3)[0][None, :]
 
     mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=11, n_kl=13)
