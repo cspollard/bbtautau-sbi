@@ -87,6 +87,12 @@ def parse_args() -> argparse.Namespace:
         help="Second cardinality M >= 2 for Stage 1 N in {1, M} pretraining (Corollary 3).",
     )
     p.add_argument(
+        "--stage1-n2-frac",
+        type=float,
+        default=0.5,
+        help="Fraction of Stage 1 sets drawn with cardinality N=M (default 0.5).",
+    )
+    p.add_argument(
         "--stage1-iw",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -181,6 +187,7 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage1_patience=args.stage1_patience,
             stage1_mu_max=s1_mu_max,
             stage1_m_max=args.stage1_m_max,
+            stage1_n2_frac=args.stage1_n2_frac,
             stage1_importance_weighted=args.stage1_iw,
             stage1_clf_is=args.stage1_clf_is,
             stage2_n_train_sets=args.stage2_train_sets,

@@ -657,8 +657,9 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     )
     assert len(hist["val_nll"]) == 2 and all(np.isfinite(hist["val_nll"]))
 
-    # Built-in NominalClassifierImportanceSampler via stage1_clf_is=True
+    # Built-in NominalClassifierImportanceSampler via stage1_clf_is=True and stage1_n2_frac=0.8
     cfg.train.stage1_clf_is = True
+    cfg.train.stage1_n2_frac = 0.8
     hist_clf = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist_clf["val_nll"]) == 2 and all(np.isfinite(hist_clf["val_nll"]))
 

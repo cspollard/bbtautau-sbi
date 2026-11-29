@@ -154,10 +154,12 @@ def train_stage1(
     model.to(device)
     model.configure_stage1(n_max=float(m_max))
 
+    n2_frac = float(tcfg.stage1_n2_frac)
+    if not (0.0 <= n2_frac <= 1.0):
+        raise ValueError(f"stage1_n2_frac must be in [0, 1], got {n2_frac}")
+
     def _sample_sizes(n: int, rng: np.random.Generator) -> np.ndarray:
-        if m_max == 2:
-            return rng.integers(1, 3, size=n)
-        return np.where(rng.integers(0, 2, size=n) == 0, 1, m_max)
+        return np.where(rng.uniform(0.0, 1.0, size=n) < n2_frac, m_max, 1)
 
     rng_train = np.random.default_rng(tcfg.seed + 101)
     rng_val = np.random.default_rng(tcfg.seed + 202)

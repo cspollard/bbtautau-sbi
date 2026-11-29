@@ -108,6 +108,7 @@ class TrainConfig:
     stage1_patience: int = 10
     stage1_grad_clip: float = 1.0
     stage1_m_max: int = 2
+    stage1_n2_frac: float = 0.5
     stage1_importance_weighted: bool = True
     # Optional wider mu_HH prior range during Stage 1 (only needed when stage1_importance_weighted=False).
     stage1_mu_max: float | None = None
