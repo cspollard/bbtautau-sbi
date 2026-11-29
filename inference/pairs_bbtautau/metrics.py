@@ -154,3 +154,67 @@ def evaluate_stage3_model(
         theta_std=theta_std,
         n_events=agg_test["N"],
     )
+
+
+def compute_mu_upper_limits_and_q0(
+    logp_mu: np.ndarray,
+    mu_grid: np.ndarray,
+    cred_level: float = 0.95,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Bayesian upper limits and raw discovery statistic q0 from 1D log p(mu | data).
+
+    Args:
+        logp_mu: Unnormalized log-posterior/likelihood values of shape (n_sets, n_mu)
+            evaluated on a uniform mu_grid starting at mu = 0.
+        mu_grid: 1D array of signal strength grid points of shape (n_mu,), starting at 0.
+        cred_level: Posterior credible level for the upper limit (default 0.95).
+
+    Returns:
+        (upper_limits, q0, z0_raw), each of shape (n_sets,).
+    """
+    lp = np.asarray(logp_mu, dtype=np.float64)
+    grid = np.asarray(mu_grid, dtype=np.float64)
+    if lp.ndim != 2 or grid.ndim != 1 or lp.shape[1] != grid.shape[0]:
+        raise ValueError(f"Shape mismatch: logp_mu {lp.shape} vs mu_grid {grid.shape}")
+    if grid.shape[0] < 2:
+        raise ValueError("mu_grid must contain at least 2 points")
+
+    q0 = np.maximum(2.0 * (lp.max(axis=1) - lp[:, 0]), 0.0)
+    z0_raw = np.sqrt(q0)
+
+    lp_norm = lp - lp.max(axis=1, keepdims=True)
+    cdf = np.cumsum(np.exp(lp_norm), axis=1)
+    cdf /= cdf[:, -1:]
+    upper_limits = np.array([np.interp(cred_level, cdf[i], grid) for i in range(lp.shape[0])], dtype=np.float64)
+    return upper_limits, q0, z0_raw
+
+
+def calibrate_discovery_significance(
+    q0_obs: np.ndarray,
+    q0_null: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calibrate discovery significance Z0 empirically against a background-only (mu=0) null ensemble.
+
+    Uses the conservative empirical p-value p0 = (1 + #{q0_null >= q0_obs}) / (1 + N_null)
+    and maps to Gaussian significance Z0_cal = Phi^{-1}(1 - p0).
+
+    Args:
+        q0_obs: Observed discovery test statistics of shape (n_obs,).
+        q0_null: Null (mu=0) discovery test statistics of shape (n_null,).
+
+    Returns:
+        (p0, z0_cal), each of shape (n_obs,).
+    """
+    obs = np.asarray(q0_obs, dtype=np.float64)
+    null_sorted = np.sort(np.asarray(q0_null, dtype=np.float64))
+    n_null = null_sorted.shape[0]
+    if n_null == 0:
+        raise ValueError("q0_null must be non-empty")
+
+    # Number of null toys with q0_null >= obs
+    idx_first_ge = np.searchsorted(null_sorted, obs, side="left")
+    n_ge = n_null - idx_first_ge
+    p0 = np.minimum((1.0 + n_ge) / (1.0 + float(n_null)), 1.0 - 0.5 / (1.0 + float(n_null)))
+    z0_cal = torch.erfinv(torch.tensor(1.0 - 2.0 * p0, dtype=torch.float64)).numpy() * np.sqrt(2.0)
+    return p0, z0_cal
+

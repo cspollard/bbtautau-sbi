@@ -21,15 +21,20 @@ Training a Deep Set or Transformer posterior estimator end-to-end on $N \sim 16{
 3. **Stage 3 — Dataset-wide inference:**
    Finetune the 2D conditional normalizing flow head $q_\phi(\theta \mid \bar{T}, N)$ on the cached $(\bar{T}, N)$ summaries. Each gradient step is independent of $N$ and takes milliseconds.
 
-### Current Status & Baseline Results
-- **Scope:** Stat-only inference (no active nuisance parameters yet). The `NuisanceModel` interface in [physics.py](pairs_bbtautau/physics.py) is designed so set-level nuisances $\psi$ (e.g., background normalization, JES/JER) can be added next without changing the PAIRS pipeline.
-- **Disjoint MC splits:** Each process is split `35% / 25% / 20% / 20%` into `train_s1 / train_s3 / val / test` with `1 / split_frac` weight compensation so Stage 3 never trains on in-sample Stage 1 embeddings.
-- **Current Baseline (2.5M `top`, NNLO $K$-factor $= 3.0$, $\ell = 16$, importance-weighted $N \in \{1, 2\}$ at physical prior $\mu_{HH} \in [0, 10]$):**
-  - **Test NLL (physical units):** `2.6241` (vs. Uniform Prior `5.0106`)
-  - **RMAE:** `0.1806` ($\mu_{HH}$), `0.0929` ($\kappa_\lambda$)
-  - **Calibration (ACAUC, 0 = exact):** `0.0161` (2D HPD), `0.0110` ($\mu_{HH}$ marginal), `0.0115` ($\kappa_\lambda$ marginal)
-  - **Expected 95% upper limit on $\mu_{HH} \mid \kappa_\lambda = 1$ ($\mu_{HH}=0$ bkg-only):** **`2.75`** (`[2.45, 3.20]`) at $100\text{ fb}^{-1}$, beating $\sqrt{\mathcal{L}}$-scaled 2026 Run 2+3 limits from ATLAS ([arXiv:2607.26879](https://arxiv.org/abs/2607.26879), `2.4` at $196\text{ fb}^{-1}$ $\to$ `~3.36`) and CMS (`CMS-PAS-HIG-25-008`, `3.9` at $172\text{ fb}^{-1}$ $\to$ `~5.11`).
-  - **Stage 1 Strategy Comparison:** Importance-weighted $N \in \{1, 2\}$ at the physical prior (`Test NLL = 2.62`, `ACAUC = 0.016`, `~4 min` on MPS) outperformed standard $N \in \{1, 2\}$ with boosted $\mu_{HH} \le 300$ (`Test NLL = 3.19`, `ACAUC = 0.142`), $N \in \{1, 16\}$ with boosted $\mu_{HH} \le 300$ (`Test NLL = 2.80`, `ACAUC = 0.014`, `~18 min`, `95% UL = 4.90`), and importance-weighted $N \in \{1, 16\}$ at the physical prior (`Test NLL = 3.67`, `ACAUC = 0.188`, degraded by $\prod_{r=1}^{16} p/q_0$ weight variance). Importance-weighted $N \in \{1, 2\}$ is now the default (`--stage1-iw` with `--stage1-mu-max 0`).
+### Current Strategy & Baseline Results
+- **Scope & Nuisances:** Joint $(\mu_{HH}, \kappa_\lambda)$ inference with log-normal rate nuisances (`--nuisances norm`: `top/DYbb/ZH` $\sigma = 0.5$, `higgs` $\sigma = 0.2$, `HH` $\sigma = 0.06$) and optional JES/TES/JER shape nuisances (`--nuisances norm_shape`).
+- **Expanded MC Cache & Disjoint Splits:** `4M` `top`, `4M` `DYbb`, `500k` `HH`, `500k` `higgs`, `100k` `ZH` (NNLO $K = 3.0$), split `35% / 25% / 20% / 20%` into `train_s1 / train_s3 / val / test` with `1 / split_frac` weight compensation.
+- **Stage 1 Strategy (Per-Event Embedder, $\ell = 256$):**
+  - Trains at $N \in \{1, 2\}$ with widened signal range (`--no-stage1-iw --stage1-mu-max 150`).
+  - Supports user-pluggable per-event importance sampling via `EventImportanceSampler` in [physics.py](pairs_bbtautau/physics.py). With `--stage1-clf-is`, a `NominalClassifierImportanceSampler` scores events with $s(x) = \sigma(\text{logit}(x))$ and samples from the defensive mixture $q_p = \tfrac{1}{2}p_p + \tfrac{1}{2}q_{p,\text{clf}}$, keeping importance weights bounded in $(0, 2^N]$ for unbiased convergence.
+- **Stage 2 & Stage 3 Strategy:**
+  - Stage 2 embeds events once and builds Poisson-drawn datasets with MC bootstrap (`--stage2-mc-bootstrap`) to marginalize finite-MC variance.
+  - Stage 3 trains the conditional spline flow head on-the-fly over `train_s3` (Gaussian base default; optional `--stage3-uniform-base` for `Uniform(-1, 1)^2` with `tail_bound=1.0` and free boundary derivatives).
+- **Statistical Calibration & Baseline (`outputs/norm_k3_l256_mu150_info`, Gaussian base):**
+  - **Test NLL (physical units):** `2.4638` (vs. Uniform Prior `5.0106`)
+  - **MAE / RMAE:** `1.6788` / `0.1679` ($\mu_{HH}$), `1.1314` / `0.0754` ($\kappa_\lambda$)
+  - **Calibration (ACAUC, 0 = exact):** `0.0049` (2D HPD), `0.0043` ($\mu_{HH}$ marginal), `0.0138` ($\kappa_\lambda$ marginal)
+  - **Discovery Significance ($Z_0^{\text{cal}}$):** Calibrated empirically against `bkg(mu=0)` null toys (`calibrate_discovery_significance` in [metrics.py](pairs_bbtautau/metrics.py)) to remove $\mu \ge 0$ boundary bias. On `1,000` prior-sampled null toys, `PAIRS` achieves $Z_0^{\text{cal}} = 1.04\ [0.27, 2.20]$ on prior-sampled `SM(mu=1, kl=1)` vs `Binned(<=25b)+MCstat` at $2.27\ [1.08, 2.75]$.
 
 ---
 
@@ -41,8 +46,8 @@ Training a Deep Set or Transformer posterior estimator end-to-end on $N \sim 16{
 - **Event Selection** (applied on the full jet list before padding/truncating to `max_jets=12`):
   - Exactly $2$ $b$-tagged jets and $2$ $\tau$-tagged (non-$b$) jets
   - $m_{bb\tau\tau} > 200\text{ GeV}$, $75 < m_{bb} < 150\text{ GeV}$, $50 < m_{\tau\tau} < 125\text{ GeV}$
-- **Stage 1 Signal Contrast:** At $100\text{ fb}^{-1}$, SM $HH$ is only ~9.3 events (LO) or ~28 events (NNLO $K=3$) against ~16,732 background events. By default, Stage 1 uses importance-weighted sampling (`--stage1-iw`) from a 50/50 `HH`/background proposal at the exact physical prior $\mu_{HH} \in [0, 10]$ (see [WeightedPAIRS.md](WeightedPAIRS.md)), giving strong $\kappa_\lambda$-kinematic gradients in every batch without distorting the prior.
-- **Finite-MC Regularization:** Because `top` and `DYbb` currently have limited effective luminosity ($L_{\text{eff}} \approx 137\text{--}139\text{ fb}^{-1}$ total, $\approx 28\text{--}35\text{ fb}^{-1}$ per split), Stage 3 applies analytical finite-MC covariance augmentation to $\bar{T}$ by default (`--no-stage3-mc-aug` to disable).
+- **Stage 1 Signal Contrast:** At $100\text{ fb}^{-1}$, SM $HH$ is ~12 events ($K=3$) against ~67,414 background events. Stage 1 either widens $\mu_{HH} \le 150$ (`--no-stage1-iw --stage1-mu-max 150`, optionally paired with `--stage1-clf-is` for defensive per-event importance sampling), or uses `--stage1-iw` with a 50/50 `HH`/background proposal at $\mu_{HH} \in [0, 10]$.
+- **Finite-MC Regularization:** Stage 2/3 applies Poisson MC bootstrap (`--stage2-mc-bootstrap`, on by default) to marginalize finite-MC statistical variance cleanly.
 
 ---
 
@@ -55,11 +60,11 @@ Training a Deep Set or Transformer posterior estimator end-to-end on $N \sim 16{
 - `pairs_bbtautau/`
   - `config.py` — `PriorConfig`, `DataConfig`, `ModelConfig`, `TrainConfig`, `NuisanceConfig`, `PairsConfig`, device/seed helpers
   - `data.py` — CSV parsing, event selection, feature engineering, `.npz` caching, 4-way disjoint splitting
-  - `physics.py` — quadratic $\kappa_\lambda$ reweighting, `UniformPrior2D`, `NuisanceModel` (`StatOnlyNuisanceModel`, `LogNormalNormNuisanceModel`), `ProcessSampler`
+  - `physics.py` — quadratic $\kappa_\lambda$ reweighting, `UniformPrior2D`, `NuisanceModel`, `EventImportanceSampler` protocol, `ProcessSampler`
   - `models.py` — `PerEventEmbedder`, `ConditionalSplineFlow2D`, `PairsModel`
-  - `stages.py` — Stage 1 training, Stage 2 embedding & Poisson aggregate caching, Stage 3 flow finetuning
-  - `benchmarks.py` — centralized grid-posterior evaluator, Rate-only baseline, Binned 2D Poisson likelihood, and $N=1$ NRE unbinned oracle
-  - `metrics.py` — physical-unit Test NLL, MAE/RMAE, 2D HPD & 1D marginal ACAUC
+  - `stages.py` — Stage 1 training (with optional custom `importance_sampler`), Stage 2 embedding & Poisson aggregate caching, Stage 3 flow finetuning
+  - `benchmarks.py` — `NominalClassifier`, `NominalClassifierImportanceSampler`, `BinnedClassifierNuisanceModel` (with Barlow–Beeston MC-stat), Rate-only baseline, Binned 2D Poisson likelihood, and $N=1$ NRE unbinned oracle
+  - `metrics.py` — physical-unit Test NLL, MAE/RMAE, 2D HPD & 1D marginal ACAUC, `compute_mu_upper_limits_and_q0`, `calibrate_discovery_significance`
   - `plotting.py` — loss curves, yield curve, SM & grid 2D posterior contours, recovery/pulls, calibration plot
 - `tests/test_pairs.py` — unit and smoke tests
 
@@ -87,10 +92,10 @@ Designed without `BatchNorm` (using `LayerNorm` + `SiLU`, `dropout=0.12`) for va
 
 ### Conditional Normalizing Flow Head $q_\phi(\theta \mid \bar{T}, N)$ (`ConditionalSplineFlow2D`)
 - **Targets:** $\theta = (\mu_{HH}, \kappa_\lambda)$ standardized to zero mean and unit variance using prior moments, with $-\sum_j \log \sigma_j$ added to `log_prob` for exact NLL in physical units.
-- **Context Network:** `Linear(l + 1 -> 64) -> LayerNorm -> SiLU -> Linear(64 -> 64) -> LayerNorm -> SiLU`.
-- **Flow Transforms:** `4` alternating `RationalQuadraticCoupling2D` layers (transforming $\mu_{HH}$ then $\kappa_\lambda$, etc.) over a standard 2D Gaussian base $\mathcal{N}(0, I_2)$:
-  - Conditioner per coupling layer: `Linear(1 + 64 -> 64) -> LayerNorm -> SiLU -> 1 ResidualMLPBlock(64) -> LayerNorm -> SiLU -> Linear(64 -> 3K - 1)` (near-identity initialized).
-  - Spline: `K = 10` rational-quadratic bins on `[-3.5, 3.5]` with linear identity tails outside.
+- **Context Network:** `Linear(l + 1 -> 64) -> SiLU -> Linear(64 -> 64) -> SiLU`.
+- **Flow Transforms:** `4` alternating `RationalQuadraticCoupling2D` layers (transforming $\mu_{HH}$ then $\kappa_\lambda$, etc.) over a standard 2D Gaussian base $\mathcal{N}(0, I_2)$ (or `Uniform(-1, 1)^2` with `--stage3-uniform-base` and free boundary derivatives):
+  - Conditioner per coupling layer: `Linear(1 + 64 -> 64) -> SiLU -> 1 ResidualMLPBlock(64) -> SiLU -> Linear(64 -> 3K - 1)` (`3K + 1` for uniform base, near-identity initialized).
+  - Spline: `K = 10` rational-quadratic bins on `[-3.5, 3.5]` with linear identity tails outside (`[-1, 1]` for uniform base).
 
 ---
 
@@ -108,12 +113,12 @@ cd inference
 # Re-run only Stage 2 -> Stage 3 -> Evaluation (e.g. after changing Stage 3 settings)
 .venv/bin/python run_pipeline.py --stage stage2 --stage3-epochs 120
 
-# Custom production run
+# Current production run (norm nuisances, l=256, Stage 1 mu<=150 + NominalClassifier IS)
 .venv/bin/python run_pipeline.py --stage all \
-  --embed-dim 16 \
-  --stage1-epochs 60 --stage1-batches 300 \
-  --stage2-train-sets 50000 --stage2-val-sets 8000 --stage2-test-sets 5000 \
-  --stage3-epochs 120 --eval-samples 2000
+  --nuisances norm --k-factor 3.0 --embed-dim 256 \
+  --no-stage1-iw --stage1-mu-max 150 --stage1-clf-is \
+  --stage2-mc-bootstrap --device mps \
+  --output-dir outputs/norm_k3_l256_mu150_clf_is
 
 # Cheap Stage 1 embedding sufficiency check (~20s on MPS): raw oracle vs frozen t_omega(x) ln(p_s/p_b)
 .venv/bin/python check_llr_embedding.py --device mps \

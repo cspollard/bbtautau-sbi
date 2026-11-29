@@ -93,14 +93,11 @@ def parse_args() -> argparse.Namespace:
         help="Use importance-weighted Stage 1 loss with fixed 50/50 bkg/HH proposal q_0.",
     )
     p.add_argument(
-        "--stage1-info-weighting",
+        "--stage1-clf-is",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Weight Stage 1 gradients by ramped posterior-sensitivity informativeness.",
+        help="Use a NominalClassifier surrogate as a defensive per-event importance sampler in Stage 1.",
     )
-    p.add_argument("--stage1-info-ramp-epochs", type=float, default=1.0)
-    p.add_argument("--stage1-info-ramp-tau", type=float, default=0.25)
-    p.add_argument("--stage1-info-floor", type=float, default=0.2)
 
     # Stage 2 caching
     p.add_argument("--stage2-train-sets", type=int, default=20_000)
@@ -119,6 +116,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stage3-lr", type=float, default=4e-4)
     p.add_argument("--stage3-patience", type=int, default=15)
     p.add_argument("--no-stage3-reinit-head", action="store_true")
+    p.add_argument(
+        "--stage3-logit-mu",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use logit transform on mu_HH in Stage 3 flow head to eliminate [0, mu_max] boundary leakage.",
+    )
+    p.add_argument(
+        "--stage3-uniform-base",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use Uniform(-1, 1)^2 base with tail_bound=1.0 in Stage 3 flow head for exact bounded support.",
+    )
 
     # Nuisance parameters
     p.add_argument(
@@ -173,10 +182,7 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage1_mu_max=s1_mu_max,
             stage1_m_max=args.stage1_m_max,
             stage1_importance_weighted=args.stage1_iw,
-            stage1_info_weighting=args.stage1_info_weighting,
-            stage1_info_ramp_epochs=args.stage1_info_ramp_epochs,
-            stage1_info_ramp_tau=args.stage1_info_ramp_tau,
-            stage1_info_floor=args.stage1_info_floor,
+            stage1_clf_is=args.stage1_clf_is,
             stage2_n_train_sets=args.stage2_train_sets,
             stage2_n_val_sets=args.stage2_val_sets,
             stage2_n_test_sets=args.stage2_test_sets,
@@ -186,6 +192,8 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage3_lr=args.stage3_lr,
             stage3_patience=args.stage3_patience,
             stage3_reinit_head=not args.no_stage3_reinit_head,
+            stage3_logit_mu=args.stage3_logit_mu,
+            stage3_uniform_base=args.stage3_uniform_base,
             eval_num_samples=args.eval_samples,
         ),
         nuisance=NuisanceConfig(

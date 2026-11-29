@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -245,6 +245,18 @@ def build_nuisance_model(cfg: NuisanceConfig) -> NuisanceModel:
     raise ValueError(f"Unknown nuisance mode: {cfg.mode}")
 
 
+@runtime_checkable
+class EventImportanceSampler(Protocol):
+    """User-pluggable per-event importance scorer for Stage 1 training.
+
+    Implementations return a dict mapping each process name in `split.processes`
+    to a 1D non-negative array of per-event importance scores.
+    """
+
+    def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        ...
+
+
 class ProcessSampler:
     """Vectorized event sampler for a single split (train, val, or test)."""
 
@@ -254,6 +266,7 @@ class ProcessSampler:
         nuisance_model: NuisanceModel | None = None,
         hh_k_factor: float = 1.0,
         feature_stats: FeatureStats | None = None,
+        event_scores: dict[str, np.ndarray] | None = None,
     ) -> None:
         self.split = split
         self.nuisance_model = nuisance_model or StatOnlyNuisanceModel()
@@ -261,20 +274,35 @@ class ProcessSampler:
         self.feature_stats = feature_stats
         self.backgrounds = split.backgrounds
         self.signal = split.signal
+        self.event_scores = event_scores
 
-        # Precompute background yields and verify constant-weight optimization
+        # Precompute background yields, nominal CDFs, and optional defensive IS proposals
         self.bkg_yields: dict[str, float] = {}
         self.bkg_uniform: dict[str, bool] = {}
         self.bkg_cdfs: dict[str, np.ndarray] = {}
+        self.bkg_prop_cdfs: dict[str, np.ndarray] = {}
+        self.bkg_prop_iw: dict[str, np.ndarray] = {}
         for b in self.backgrounds:
             pool = split.processes[b]
-            w = pool.weights[:, 0]
+            w = pool.weights[:, 0].astype(np.float64)
             self.bkg_yields[b] = float(w.sum())
             is_unif = bool(np.allclose(w, w[0], rtol=1e-6, atol=0.0))
             self.bkg_uniform[b] = is_unif
+            p_b = np.maximum(w, 0.0)
+            p_b_sum = float(p_b.sum())
+            p_b = p_b / p_b_sum if p_b_sum > 0.0 else np.full(len(w), 1.0 / max(len(w), 1), dtype=np.float64)
             if not is_unif:
-                cdf = np.cumsum(w)
-                self.bkg_cdfs[b] = cdf / cdf[-1]
+                self.bkg_cdfs[b] = np.cumsum(p_b)
+            if event_scores is not None and b in event_scores:
+                s_b = np.maximum(np.asarray(event_scores[b], dtype=np.float64), 0.0)
+                if s_b.shape != (pool.num_events,):
+                    raise ValueError(f"event_scores[{b}] must have shape ({pool.num_events},), got {s_b.shape}")
+                ws = p_b * s_b
+                ws_sum = float(ws.sum())
+                q_score = ws / ws_sum if ws_sum > 0.0 else p_b
+                q_b = 0.5 * p_b + 0.5 * q_score
+                self.bkg_prop_cdfs[b] = np.cumsum(q_b) / q_b.sum()
+                self.bkg_prop_iw[b] = np.where(q_b > 0.0, p_b / np.maximum(q_b, 1e-12), 0.0)
 
         sig_pool = split.processes[self.signal]
         self.hh_weights = sig_pool.weights * self.hh_k_factor  # (M_hh, 3) float64: nom, kl0, kl2
@@ -283,6 +311,21 @@ class ProcessSampler:
         self.hh_env_weights = np.maximum(np.max(np.abs(self.hh_weights), axis=1), 1e-12)
         self.hh_env_sum = float(self.hh_env_weights.sum())
         self.hh_env_cdf = np.cumsum(self.hh_env_weights) / self.hh_env_sum
+        self.hh_scores: np.ndarray | None = None
+        self.hh_env_prop_cdf: np.ndarray | None = None
+        self.hh_env_prop_iw: np.ndarray | None = None
+        if event_scores is not None and self.signal in event_scores:
+            s_hh = np.maximum(np.asarray(event_scores[self.signal], dtype=np.float64), 0.0)
+            if s_hh.shape != (sig_pool.num_events,):
+                raise ValueError(f"event_scores[{self.signal}] must have shape ({sig_pool.num_events},), got {s_hh.shape}")
+            self.hh_scores = s_hh
+            p_env = self.hh_env_weights / self.hh_env_sum
+            ws_env = p_env * s_hh
+            ws_env_sum = float(ws_env.sum())
+            q_env_score = ws_env / ws_env_sum if ws_env_sum > 0.0 else p_env
+            q_env = 0.5 * p_env + 0.5 * q_env_score
+            self.hh_env_prop_cdf = np.cumsum(q_env) / q_env.sum()
+            self.hh_env_prop_iw = p_env / np.maximum(q_env, 1e-12)
 
     def total_bkg_yield(self, psi: dict[str, float] | None = None) -> float:
         return sum(
@@ -340,7 +383,8 @@ class ProcessSampler:
         set_sizes: np.ndarray,
         rng: np.random.Generator,
         psi: NuisanceSample | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_is_weights: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample a batch of sets of small cardinality N in {1, 2} for Stage 1.
 
         Returns:
@@ -391,6 +435,7 @@ class ProcessSampler:
         out_evts = np.zeros((batch_size, max_n, f_evt), dtype=np.float32)
 
         slot_valid = np.arange(max_n)[None, :] < set_sizes[:, None]
+        slot_ratios = np.ones((batch_size, max_n), dtype=np.float64)
 
         # Sample background slots in bulk per process
         for pid, b in enumerate(self.backgrounds):
@@ -398,8 +443,14 @@ class ProcessSampler:
             rows, cols = np.nonzero(mask_pb)
             if len(rows) == 0:
                 continue
-            ev_idx = self._draw_process_indices(b, len(rows), 1.0, rng)
             pool = self.split.processes[b]
+            if b in self.bkg_prop_cdfs:
+                ev_idx = np.searchsorted(
+                    self.bkg_prop_cdfs[b], rng.uniform(0.0, 1.0, size=len(rows)), side="right"
+                ).clip(0, pool.num_events - 1)
+                slot_ratios[rows, cols] = self.bkg_prop_iw[b][ev_idx]
+            else:
+                ev_idx = self._draw_process_indices(b, len(rows), 1.0, rng)
             out_jets[rows, cols] = pool.jet_features[ev_idx]
             out_jmask[rows, cols] = pool.jet_mask[ev_idx]
             out_evts[rows, cols] = pool.evt_features[ev_idx]
@@ -416,6 +467,7 @@ class ProcessSampler:
             # Process in chunks to keep temporary memory bounded
             chunk_size = 64
             ev_indices = np.empty(len(hh_rows), dtype=np.int64)
+            hh_iw = np.ones(len(hh_rows), dtype=np.float64)
             for start in range(0, len(hh_rows), chunk_size):
                 end = min(start + chunk_size, len(hh_rows))
                 w_chunk = (
@@ -430,14 +482,36 @@ class ProcessSampler:
                 if np.any(zero_mask):
                     w_chunk[zero_mask] = 1.0
                     w_sums[zero_mask] = float(hh_pool.num_events)
-                cdf_chunk = np.cumsum(w_chunk / w_sums, axis=1)
-                u_chunk = rng.uniform(0.0, 1.0, size=(end - start, 1))
-                ev_indices[start:end] = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, hh_pool.num_events - 1)
+                p_chunk = w_chunk / w_sums
+                if self.hh_scores is not None:
+                    ws_chunk = p_chunk * self.hh_scores[None, :]
+                    ws_sums = ws_chunk.sum(axis=1, keepdims=True)
+                    q_score = np.where(ws_sums > 0.0, ws_chunk / np.maximum(ws_sums, 1e-12), p_chunk)
+                    q_chunk = 0.5 * p_chunk + 0.5 * q_score
+                    cdf_chunk = np.cumsum(q_chunk, axis=1)
+                    u_chunk = rng.uniform(0.0, 1.0, size=(end - start, 1))
+                    ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, hh_pool.num_events - 1)
+                    row_ar = np.arange(end - start)
+                    hh_iw[start:end] = p_chunk[row_ar, ev_sub] / np.maximum(q_chunk[row_ar, ev_sub], 1e-12)
+                else:
+                    cdf_chunk = np.cumsum(p_chunk, axis=1)
+                    u_chunk = rng.uniform(0.0, 1.0, size=(end - start, 1))
+                    ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, hh_pool.num_events - 1)
+                ev_indices[start:end] = ev_sub
 
             out_jets[hh_rows, hh_cols] = hh_pool.jet_features[ev_indices]
             out_jmask[hh_rows, hh_cols] = hh_pool.jet_mask[ev_indices]
             out_evts[hh_rows, hh_cols] = hh_pool.evt_features[ev_indices]
+            slot_ratios[hh_rows, hh_cols] = hh_iw
 
+        if return_is_weights:
+            is_weights = np.prod(slot_ratios, axis=1).astype(np.float32)
+            return (
+                torch.from_numpy(out_jets),
+                torch.from_numpy(out_jmask),
+                torch.from_numpy(out_evts),
+                torch.from_numpy(is_weights),
+            )
         return (
             torch.from_numpy(out_jets),
             torch.from_numpy(out_jmask),
@@ -520,8 +594,15 @@ class ProcessSampler:
                     continue
                 r_sub = bkg_rows[sel]
                 c_sub = bkg_cols[sel]
-                ev_idx = self._draw_process_indices(b, len(r_sub), 1.0, rng)
                 pool = self.split.processes[b]
+                if b in self.bkg_prop_cdfs:
+                    ev_idx = np.searchsorted(
+                        self.bkg_prop_cdfs[b], rng.uniform(0.0, 1.0, size=len(r_sub)), side="right"
+                    ).clip(0, pool.num_events - 1)
+                    ev_iw = self.bkg_prop_iw[b][ev_idx]
+                else:
+                    ev_idx = self._draw_process_indices(b, len(r_sub), 1.0, rng)
+                    ev_iw = 1.0
                 out_jmask[r_sub, c_sub] = pool.jet_mask[ev_idx]
                 if use_shape:
                     out_raw[r_sub, c_sub] = pool.raw_jets[ev_idx]
@@ -529,16 +610,23 @@ class ProcessSampler:
                     out_jets[r_sub, c_sub] = pool.jet_features[ev_idx]
                     out_evts[r_sub, c_sub] = pool.evt_features[ev_idx]
                 mult_b = bkg_yields_mat[r_sub, pid] / max(self.bkg_yields[b], 1e-12)
-                slot_ratios[r_sub, c_sub] = (mult_b * total_bkg_nom) / (
+                slot_ratios[r_sub, c_sub] = ev_iw * (mult_b * total_bkg_nom) / (
                     (1.0 - sig_proposal_frac) * lam_total[r_sub]
                 )
 
-        # Signal slots drawn from fixed HH envelope q_0
+        # Signal slots drawn from fixed HH envelope q_0 (optionally tilted by defensive IS)
         sig_rows, sig_cols = np.nonzero(slot_valid & is_sig)
         if len(sig_rows) > 0:
-            ev_idx = np.searchsorted(
-                self.hh_env_cdf, rng.uniform(0.0, 1.0, size=len(sig_rows)), side="right"
-            ).clip(0, sample_pool.num_events - 1)
+            if self.hh_env_prop_cdf is not None and self.hh_env_prop_iw is not None:
+                ev_idx = np.searchsorted(
+                    self.hh_env_prop_cdf, rng.uniform(0.0, 1.0, size=len(sig_rows)), side="right"
+                ).clip(0, sample_pool.num_events - 1)
+                ev_iw = self.hh_env_prop_iw[ev_idx]
+            else:
+                ev_idx = np.searchsorted(
+                    self.hh_env_cdf, rng.uniform(0.0, 1.0, size=len(sig_rows)), side="right"
+                ).clip(0, sample_pool.num_events - 1)
+                ev_iw = 1.0
             out_jmask[sig_rows, sig_cols] = sample_pool.jet_mask[ev_idx]
             if use_shape:
                 out_raw[sig_rows, sig_cols] = sample_pool.raw_jets[ev_idx]
@@ -552,7 +640,7 @@ class ProcessSampler:
                 kappa_lambda=theta[sig_rows, 1],
                 clamp_negative=False,
             ) * hh_mults[sig_rows]
-            slot_ratios[sig_rows, sig_cols] = (w_target * self.hh_env_sum) / (
+            slot_ratios[sig_rows, sig_cols] = ev_iw * (w_target * self.hh_env_sum) / (
                 sig_proposal_frac * self.hh_env_weights[ev_idx] * lam_total[sig_rows]
             )
 

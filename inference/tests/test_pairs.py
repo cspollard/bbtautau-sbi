@@ -9,15 +9,17 @@ import pytest
 import torch
 
 from pairs_bbtautau.config import DataConfig, ModelConfig, PairsConfig, PriorConfig, TrainConfig
-from pairs_bbtautau.data import ProcessData, build_splits, parse_and_select_process
+from pairs_bbtautau.data import FeatureStats, ProcessData, build_splits, parse_and_select_process
 from pairs_bbtautau.metrics import (
+    calibrate_discovery_significance,
     compute_empirical_coverage_1d,
     compute_empirical_coverage_2d_hpd,
+    compute_mu_upper_limits_and_q0,
     evaluate_stage3_model,
 )
 from pairs_bbtautau.models import ConditionalSplineFlow2D, PairsModel, _rational_quadratic_spline
 from pairs_bbtautau.physics import ProcessSampler, UniformPrior2D, compute_hh_weights
-from pairs_bbtautau.stages import run_stage2, train_stage1, train_stage3
+from pairs_bbtautau.stages import load_checkpoint, run_stage2, save_checkpoint, train_stage1, train_stage3
 
 
 def test_quadratic_kappa_lambda_reweighting_exact_points():
@@ -583,63 +585,12 @@ def test_shape_nuisance_jes_tes_pipeline(tmp_path: Path) -> None:
     assert aggs["train"]["T_bar"].shape == (32, 8) and np.isfinite(aggs["train"]["T_bar"]).all()
 
 
-def test_informativeness_event_and_dataset_metrics() -> None:
-    """Verify per-event sensitivity/grad-norm, proposal normalization, and dataset informativeness."""
-    from pairs_bbtautau.informativeness import (
-        dataset_informativeness,
-        event_embedding_gradient_norm,
-        event_posterior_sensitivity,
-        normalize_proposal_weights,
-    )
-
-    rng = np.random.default_rng(789)
-    n_mc = 40
-    raw_jets = np.zeros((n_mc, 6, 6), dtype=np.float32)
-    raw_jets[:, :4, 3:6] = rng.normal(0.0, 30.0, size=(n_mc, 4, 3)).astype(np.float32)
-    raw_jets[:, :2, 0] = 1.0
-    raw_jets[:, 2:4, 2] = 1.0
-    jmask = np.zeros((n_mc, 6), dtype=bool)
-    jmask[:, :4] = True
-    invs = rng.normal(0.0, 1.0, size=(n_mc, 16)).astype(np.float32)
-    procs = {
-        "top": ProcessData("top", raw_jets, jmask, invs, np.ones((n_mc, 1)), n_mc, n_mc),
-        "HH": ProcessData("HH", raw_jets, jmask, invs, np.ones((n_mc, 3)), n_mc, n_mc),
-    }
-    splits, _ = build_splits(procs, DataConfig(backgrounds=("top",), signal="HH", lumi_pb_inv=1.0, max_jets=6))
-    prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=5.0, kl_min=-2.0, kl_max=4.0))
-    mcfg = ModelConfig(
-        embed_dim=8, jet_hidden_dim=16, jet_num_heads=2, jet_num_layers=1,
-        event_hidden_dim=16, event_num_blocks=1, flow_num_transforms=2,
-        flow_hidden_dim=16, flow_num_blocks=1, flow_num_bins=6, context_hidden_dim=16,
-    )
-    model = PairsModel(
-        11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), mcfg
-    )
-    dev = torch.device("cpu")
-
-    sens = event_posterior_sensitivity(model, splits["train_s1"], prior, dev, n_mu=3, n_kl=3)
-    gnorm = event_embedding_gradient_norm(model, splits["train_s1"], prior, dev, n_mu=3, n_kl=3)
-    for pname in ("top", "HH"):
-        n_p = splits["train_s1"].processes[pname].num_events
-        assert sens[pname].shape == (n_p,) and np.all(np.isfinite(sens[pname])) and np.all(sens[pname] >= 0.0)
-        assert gnorm[pname].shape == (n_p,) and np.all(np.isfinite(gnorm[pname])) and np.all(gnorm[pname] >= 0.0)
-
-    q = normalize_proposal_weights(gnorm["top"], np.ones_like(gnorm["top"]), floor_eps=0.2)
-    assert np.isclose(q.sum(), 1.0) and np.all(q > 0.0)
-
-    t_bar = torch.randn(6, 8)
-    counts = torch.tensor([100, 200, 300, 400, 500, 600], dtype=torch.long)
-    d_info = dataset_informativeness(model, t_bar, counts, prior, num_samples=32, n_mu=3, n_kl=3)
-    for k in ("kl_gain", "post_std_logp", "summary_grad_norm"):
-        assert d_info[k].shape == (6,) and np.all(np.isfinite(d_info[k]))
-
-
-def test_stage1_ramped_info_weighting(tmp_path) -> None:
-    from pairs_bbtautau.informativeness import batch_set_informativeness_weights, make_probe_theta_grid
-    from pairs_bbtautau.stages import train_stage1
+def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
+    """Verify user-pluggable EventImportanceSampler and NominalClassifierImportanceSampler."""
+    from pairs_bbtautau.physics import EventImportanceSampler
 
     rng = np.random.default_rng(101)
-    n_mc = 60
+    n_mc = 120
     raw_jets = np.zeros((n_mc, 6, 6), dtype=np.float32)
     raw_jets[:, :4, 3:6] = rng.normal(0.0, 30.0, size=(n_mc, 4, 3)).astype(np.float32)
     raw_jets[:, :2, 0] = 1.0
@@ -654,6 +605,36 @@ def test_stage1_ramped_info_weighting(tmp_path) -> None:
     dcfg = DataConfig(backgrounds=("top",), signal="HH", lumi_pb_inv=1.0, max_jets=6)
     splits, fstats = build_splits(procs, dcfg)
     prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=5.0, kl_min=-2.0, kl_max=4.0))
+
+    class TailSampler:
+        def score_split(self, split) -> dict[str, np.ndarray]:
+            return {
+                p: np.where(pool.evt_features[:, 0] > 0.5, 10.0, 0.1).astype(np.float64)
+                for p, pool in split.processes.items()
+            }
+
+    custom = TailSampler()
+    assert isinstance(custom, EventImportanceSampler)
+    scores = custom.score_split(splits["train_s1"])
+
+    smp_nom = ProcessSampler(splits["train_s1"], hh_k_factor=1.0)
+    smp_is = ProcessSampler(splits["train_s1"], hh_k_factor=1.0, event_scores=scores)
+    n_sets = 4000
+    theta = prior.sample(n_sets, rng)
+    sizes = rng.integers(1, 3, size=n_sets)
+    _, _, ef_nom = smp_nom.sample_small_sets_batch(theta, sizes, rng)
+    _, _, ef_is, iw = smp_is.sample_small_sets_batch(theta, sizes, rng, return_is_weights=True)
+
+    iw_np = iw.numpy()
+    assert iw_np.shape == (n_sets,) and np.all((iw_np > 0.0) & (iw_np <= 4.0001))
+    assert np.isclose(iw_np.mean(), 1.0, atol=0.04)
+    # High-score tail is oversampled under proposal q compared to nominal p
+    assert float((ef_is[:, 0, 0] > 0.5).float().mean()) > float((ef_nom[:, 0, 0] > 0.5).float().mean()) + 0.08
+    # Unweighted estimator matches nominal expectation
+    mean_nom = float(ef_nom[:, 0, 0].mean())
+    mean_is = float((ef_is[:, 0, 0] * iw).mean())
+    assert abs(mean_is - mean_nom) < 0.08
+
     mcfg = ModelConfig(
         embed_dim=8, jet_hidden_dim=16, jet_num_heads=2, jet_num_layers=1,
         event_hidden_dim=16, event_num_blocks=1, flow_num_transforms=2,
@@ -666,24 +647,20 @@ def test_stage1_ramped_info_weighting(tmp_path) -> None:
         stage1_batch_size=16,
         stage1_val_sets=32,
         stage1_importance_weighted=False,
-        stage1_info_weighting=True,
-        stage1_info_ramp_epochs=1.0,
-        stage1_info_ramp_tau=0.25,
-        stage1_info_floor=0.2,
     )
     cfg = PairsConfig(data=dcfg, prior=prior.cfg, model=mcfg, train=tcfg, output_dir=tmp_path)
     model = PairsModel(
         11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), mcfg
     )
-    probe = make_probe_theta_grid(prior, n_mu=3, n_kl=3)
-    w, ema = batch_set_informativeness_weights(
-        model, torch.randn(8, 8), torch.ones(8, dtype=torch.long), probe, alpha=0.5, floor_eps=0.2
+    hist = train_stage1(
+        model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"), importance_sampler=custom
     )
-    assert w.shape == (8,) and torch.isfinite(w).all() and torch.isclose(w.mean(), torch.tensor(1.0), atol=1e-4)
-    assert ema >= 0.0
-
-    hist = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist["val_nll"]) == 2 and all(np.isfinite(hist["val_nll"]))
+
+    # Built-in NominalClassifierImportanceSampler via stage1_clf_is=True
+    cfg.train.stage1_clf_is = True
+    hist_clf = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    assert len(hist_clf["val_nll"]) == 2 and all(np.isfinite(hist_clf["val_nll"]))
 
 
 def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
@@ -737,3 +714,100 @@ def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
     ll_pois = binned.log_likelihood_grid(obs_hist, mu_grid, kl_grid, include_mc_stat=False)
     assert ll_nb.shape == (1, 11, 13) and np.all(np.isfinite(ll_nb))
     assert ll_pois.shape == (1, 11, 13) and np.all(np.isfinite(ll_pois))
+
+
+def test_logit_mu_jacobian_and_bounds() -> None:
+    import math
+    mcfg = ModelConfig(embed_dim=8, flow_num_transforms=2, flow_hidden_dim=16, flow_num_bins=6, context_hidden_dim=16)
+    model = PairsModel(11, 16, torch.zeros(2), torch.ones(2), mcfg)
+    model.set_theta_stats(
+        torch.tensor([0.0, 2.5]),
+        torch.tensor([math.pi / math.sqrt(3.0), 4.0]),
+        logit_mu=True,
+        mu_min=0.0,
+        mu_max=10.0,
+    )
+    model.eval()
+    tb = torch.zeros(1, 8)
+    cnt = torch.tensor([100], dtype=torch.long)
+    with torch.no_grad():
+        s = model.sample_from_aggregates(tb, cnt, num_samples=500)
+        assert (s[:, :, 0] > 0.0).all() and (s[:, :, 0] < 10.0).all()
+        # Check 2D integral over [0, 10] x [-25, 30] is ~1.0
+        mu_g = torch.linspace(0.01, 9.99, 60)
+        kl_g = torch.linspace(-25.0, 30.0, 60)
+        mm, kk = torch.meshgrid(mu_g, kl_g, indexing="ij")
+        th = torch.stack([mm.reshape(-1), kk.reshape(-1)], dim=-1)
+        lp = model.log_prob_from_aggregates(th, tb.expand(len(th), -1), cnt.expand(len(th)))
+        dmu = float(mu_g[1] - mu_g[0])
+        dkl = float(kl_g[1] - kl_g[0])
+        integral = float(torch.exp(lp).sum().item()) * dmu * dkl
+        assert 0.90 < integral < 1.10
+
+
+def test_stage3_uniform_base_bounds_and_integral(tmp_path: Path) -> None:
+    mcfg = ModelConfig(embed_dim=8, flow_num_transforms=2, flow_hidden_dim=16, flow_num_bins=6, context_hidden_dim=16)
+    model = PairsModel(11, 16, torch.zeros(2), torch.ones(2), mcfg)
+    model.reset_flow_head(uniform_base=True)
+    assert model.flow_head.transforms[0].free_boundary_derivatives is True
+    assert model.flow_head.transforms[0].out_proj.out_features == 3 * mcfg.flow_num_bins + 1
+    model.set_theta_stats(
+        torch.tensor([5.0, 2.5]),
+        torch.tensor([5.0, 7.5]),
+    )
+    model.eval()
+    tb = torch.zeros(1, 8)
+    cnt = torch.tensor([100], dtype=torch.long)
+    with torch.no_grad():
+        s = model.sample_from_aggregates(tb, cnt, num_samples=500)
+        assert (s[:, :, 0] >= 0.0).all() and (s[:, :, 0] <= 10.0).all()
+        assert (s[:, :, 1] >= -5.0).all() and (s[:, :, 1] <= 10.0).all()
+        # Check 2D integral over [0, 10] x [-5, 10] is ~1.0
+        mu_g = torch.linspace(0.05, 9.95, 60)
+        kl_g = torch.linspace(-4.95, 9.95, 60)
+        mm, kk = torch.meshgrid(mu_g, kl_g, indexing="ij")
+        th = torch.stack([mm.reshape(-1), kk.reshape(-1)], dim=-1)
+        lp = model.log_prob_from_aggregates(th, tb.expand(len(th), -1), cnt.expand(len(th)))
+        dmu = float(mu_g[1] - mu_g[0])
+        dkl = float(kl_g[1] - kl_g[0])
+        integral = float(torch.exp(lp).sum().item()) * dmu * dkl
+        assert 0.90 < integral < 1.10
+
+    cfg = PairsConfig(model=mcfg, prior=PriorConfig(mu_min=0.0, mu_max=10.0, kl_min=-5.0, kl_max=10.0))
+    fstats = FeatureStats(
+        jet_mean=np.zeros(11, dtype=np.float32),
+        jet_std=np.ones(11, dtype=np.float32),
+        evt_mean=np.zeros(16, dtype=np.float32),
+        evt_std=np.ones(16, dtype=np.float32),
+    )
+    ckpt_path = tmp_path / "stage3_best.pt"
+    save_checkpoint(ckpt_path, model, cfg, fstats)
+    loaded, _ = load_checkpoint(ckpt_path, cfg, UniformPrior2D(cfg.prior), torch.device("cpu"))
+    assert loaded.flow_head.uniform_base is True
+
+
+def test_z0_empirical_calibration_and_upper_limits() -> None:
+    mu_grid = np.linspace(0.0, 10.0, 401)
+    # Exact Gaussian log-likelihood centered at mu_hat = 1.5 with sigma = 0.5
+    lp = -0.5 * ((mu_grid[None, :] - 1.5) / 0.5) ** 2
+    u95, q0, z0_raw = compute_mu_upper_limits_and_q0(lp, mu_grid, cred_level=0.95)
+    assert np.isclose(z0_raw[0], 3.0, atol=1e-3)
+    assert np.isclose(q0[0], 9.0, atol=1e-3)
+    # 95% quantile of N(1.5, 0.5^2) truncated to >=0 is ~1.5 + 1.645 * 0.5 = 2.322
+    assert 2.25 < u95[0] < 2.40
+
+    # Empirical calibration removes a positive boundary/offset bias in q0_null
+    rng = np.random.default_rng(42)
+    z_null = rng.normal(1.2, 1.0, size=2000)
+    q0_null = np.maximum(z_null, 0.0) ** 2
+    _, z0_cal_null = calibrate_discovery_significance(q0_null, q0_null)
+    assert abs(float(np.median(z0_cal_null))) < 0.10
+    assert -1.15 < float(np.quantile(z0_cal_null, 0.16)) < -0.85
+    assert 0.85 < float(np.quantile(z0_cal_null, 0.84)) < 1.15
+
+    z_sig = rng.normal(3.0, 1.0, size=500)
+    q0_sig = np.maximum(z_sig, 0.0) ** 2
+    p0_sig, z0_cal_sig = calibrate_discovery_significance(q0_sig, q0_null)
+    assert np.all((p0_sig > 0.0) & (p0_sig < 1.0))
+    assert 1.6 < float(np.median(z0_cal_sig)) < 2.0
+

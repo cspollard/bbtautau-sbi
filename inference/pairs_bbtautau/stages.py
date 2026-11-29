@@ -10,11 +10,12 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from .benchmarks import NominalClassifierImportanceSampler
 from .config import PairsConfig, PriorConfig
 from .data import FeatureStats, SplitDataset, featurize_raw_jets
-from .informativeness import batch_set_informativeness_weights, make_probe_theta_grid
 from .models import PairsModel
 from .physics import (
+    EventImportanceSampler,
     NuisanceModel,
     ProcessSampler,
     StatOnlyNuisanceModel,
@@ -57,6 +58,7 @@ def save_checkpoint(
         "stage1_n_max": model.stage1_n_max,
         "jet_feat_dim": model.jet_feat_dim,
         "evt_feat_dim": model.evt_feat_dim,
+        "uniform_base": bool(getattr(model.flow_head, "uniform_base", False)),
         "feature_stats": feature_stats.to_dict(),
         "extra": extra or {},
     }
@@ -82,7 +84,9 @@ def load_checkpoint(
     ).to(device)
     model.n_encoding_mode = ckpt["n_encoding_mode"]
     model.stage1_n_max = float(ckpt["stage1_n_max"])
-    model.load_state_dict(ckpt["model_state_dict"])
+    if bool(ckpt.get("uniform_base", False)):
+        model.reset_flow_head(uniform_base=True)
+    model.load_state_dict(ckpt["model_state_dict"], strict=False)
     return model, ckpt.get("extra", {})
 
 
@@ -121,17 +125,31 @@ def train_stage1(
     cfg: PairsConfig,
     device: torch.device,
     nuisance_model: NuisanceModel | None = None,
+    importance_sampler: EventImportanceSampler | None = None,
 ) -> dict[str, Any]:
     """Stage 1: Jointly pretrain per-event embedder t_omega and flow head at N in {1, 2}."""
     nuis = nuisance_model or StatOnlyNuisanceModel()
+    tcfg = cfg.train
+    if importance_sampler is None and tcfg.stage1_clf_is:
+        importance_sampler = NominalClassifierImportanceSampler.fit(
+            train_split=train_split,
+            val_split=val_split,
+            cfg=cfg.model,
+            device=device,
+            hh_k_factor=cfg.data.hh_k_factor,
+            seed=tcfg.seed,
+        )
+    event_scores = importance_sampler.score_split(train_split) if importance_sampler is not None else None
     train_sampler = ProcessSampler(
-        train_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats
+        train_split,
+        nuis,
+        hh_k_factor=cfg.data.hh_k_factor,
+        feature_stats=feature_stats,
+        event_scores=event_scores,
     )
     val_sampler = ProcessSampler(
         val_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats
     )
-
-    tcfg = cfg.train
     m_max = max(2, int(tcfg.stage1_m_max))
     model.to(device)
     model.configure_stage1(n_max=float(m_max))
@@ -190,12 +208,6 @@ def train_stage1(
     no_improve = 0
     ckpt_path = cfg.output_dir / "checkpoints" / "stage1_best.pt"
 
-    theta_probe = None
-    ema_sens: float | None = None
-    if tcfg.stage1_info_weighting:
-        g = max(2, int(tcfg.stage1_info_probe_grid))
-        theta_probe = make_probe_theta_grid(prior_s1, n_mu=g, n_kl=g).to(device)
-
     for epoch in range(1, tcfg.stage1_epochs + 1):
         model.train()
         running_loss = 0.0
@@ -213,6 +225,11 @@ def train_stage1(
                     theta_np, sizes, rng_train, psi=psi
                 )
                 iw_t = iw.to(device)
+            elif event_scores is not None:
+                jf, jm, ef, iw = train_sampler.sample_small_sets_batch(
+                    theta_np, sizes, rng_train, psi=psi, return_is_weights=True
+                )
+                iw_t = iw.to(device)
             else:
                 jf, jm, ef = train_sampler.sample_small_sets_batch(theta_np, sizes, rng_train, psi=psi)
                 iw_t = None
@@ -227,25 +244,7 @@ def train_stage1(
             optimizer.zero_grad(set_to_none=True)
             t_bar, counts = model.aggregate_sets(jf, jm, ef, em)
             nll_vec = model.nll_from_aggregates(th_t, t_bar, counts)
-            if tcfg.stage1_info_weighting and theta_probe is not None:
-                t_epoch = float(epoch - 1) + float(batch_idx + 1) / float(tcfg.stage1_batches_per_epoch)
-                z = (t_epoch - tcfg.stage1_info_ramp_epochs) / max(tcfg.stage1_info_ramp_tau, 1e-6)
-                z = max(min(z, 30.0), -30.0)
-                alpha = 1.0 / (1.0 + math.exp(-z))
-                w_info, ema_sens = batch_set_informativeness_weights(
-                    model=model,
-                    t_bar=t_bar.detach(),
-                    counts=counts,
-                    theta_probe=theta_probe,
-                    alpha=alpha,
-                    floor_eps=tcfg.stage1_info_floor,
-                    power=tcfg.stage1_info_power,
-                    ema_mean=ema_sens,
-                )
-                model.train()
-                loss = (iw_t * w_info * nll_vec).mean() if iw_t is not None else (w_info * nll_vec).mean()
-            else:
-                loss = (iw_t * nll_vec).mean() if iw_t is not None else nll_vec.mean()
+            loss = (iw_t * nll_vec).mean() if iw_t is not None else nll_vec.mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=tcfg.stage1_grad_clip)
             optimizer.step()
@@ -537,14 +536,33 @@ def train_stage3(
     for p in model.embedder.parameters():
         p.requires_grad_(False)
 
-    if tcfg.stage3_reinit_head:
-        model.reset_flow_head()
+    if tcfg.stage3_reinit_head or tcfg.stage3_uniform_base:
+        model.reset_flow_head(uniform_base=tcfg.stage3_uniform_base)
 
     # Restore exact target prior standardization for Stage 3 inference
-    model.set_theta_stats(
-        torch.tensor(prior.mean, dtype=torch.float32),
-        torch.tensor(prior.std, dtype=torch.float32),
-    )
+    if tcfg.stage3_uniform_base:
+        # Map [low, high] linearly onto [-1, 1]^2 matching Uniform(-1, 1)^2 base + tail_bound=1.0
+        mid = [0.5 * (prior.low[0] + prior.high[0]), 0.5 * (prior.low[1] + prior.high[1])]
+        half = [0.5 * prior.ranges[0], 0.5 * prior.ranges[1]]
+        model.set_theta_stats(
+            torch.tensor(mid, dtype=torch.float32),
+            torch.tensor(half, dtype=torch.float32),
+            logit_mu=False,
+        )
+    elif tcfg.stage3_logit_mu:
+        model.set_theta_stats(
+            torch.tensor([0.0, float(prior.mean[1])], dtype=torch.float32),
+            torch.tensor([math.pi / math.sqrt(3.0), float(prior.std[1])], dtype=torch.float32),
+            logit_mu=True,
+            mu_min=prior.low[0],
+            mu_max=prior.high[0],
+        )
+    else:
+        model.set_theta_stats(
+            torch.tensor(prior.mean, dtype=torch.float32),
+            torch.tensor(prior.std, dtype=torch.float32),
+            logit_mu=False,
+        )
 
     tbar_train_np = agg_train["T_bar"]
     tbar_mean = torch.from_numpy(tbar_train_np.mean(axis=0)).float()

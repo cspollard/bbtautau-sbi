@@ -537,6 +537,54 @@ def train_nre_oracle(
     return model
 
 
+class NominalClassifierImportanceSampler:
+    """Importance sampler using a trained NominalClassifier surrogate (sigmoid(logit) scores)."""
+
+    def __init__(self, classifier: NominalClassifier, device: torch.device) -> None:
+        self.classifier = classifier
+        self.device = device
+
+    @classmethod
+    def fit(
+        cls,
+        train_split: SplitDataset,
+        val_split: SplitDataset,
+        cfg: ModelConfig,
+        device: torch.device,
+        hh_k_factor: float = 1.0,
+        epochs: int = 30,
+        batches_per_epoch: int = 150,
+        batch_size: int = 512,
+        patience: int = 10,
+        max_seconds: float | None = 180.0,
+        seed: int = 123,
+    ) -> "NominalClassifierImportanceSampler":
+        clf = train_nominal_classifier(
+            train_split=train_split,
+            val_split=val_split,
+            cfg=cfg,
+            device=device,
+            hh_k_factor=hh_k_factor,
+            epochs=epochs,
+            batches_per_epoch=batches_per_epoch,
+            batch_size=batch_size,
+            patience=patience,
+            max_seconds=max_seconds,
+            seed=seed,
+        )
+        return cls(clf, device)
+
+    def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        scores: dict[str, np.ndarray] = {}
+        for pname, pool in split.processes.items():
+            logits = self.classifier.score_arrays(
+                pool.jet_features, pool.jet_mask, pool.evt_features, device=self.device
+            ).astype(np.float64)
+            probs = np.where(logits >= 0.0, 1.0 / (1.0 + np.exp(-logits)), np.exp(logits) / (1.0 + np.exp(logits)))
+            scores[pname] = probs
+        return scores
+
+
 @torch.no_grad()
 def evaluate_nre_oracle_sets(
     oracle: SingleEventNREOracle,
@@ -740,6 +788,54 @@ def train_nominal_classifier(
 
     model.load_state_dict(best_state)
     return model
+
+
+class NominalClassifierImportanceSampler:
+    """Importance sampler using a trained NominalClassifier surrogate (sigmoid(logit) scores)."""
+
+    def __init__(self, classifier: NominalClassifier, device: torch.device) -> None:
+        self.classifier = classifier
+        self.device = device
+
+    @classmethod
+    def fit(
+        cls,
+        train_split: SplitDataset,
+        val_split: SplitDataset,
+        cfg: ModelConfig,
+        device: torch.device,
+        hh_k_factor: float = 1.0,
+        epochs: int = 30,
+        batches_per_epoch: int = 150,
+        batch_size: int = 512,
+        patience: int = 10,
+        max_seconds: float | None = 180.0,
+        seed: int = 123,
+    ) -> "NominalClassifierImportanceSampler":
+        clf = train_nominal_classifier(
+            train_split=train_split,
+            val_split=val_split,
+            cfg=cfg,
+            device=device,
+            hh_k_factor=hh_k_factor,
+            epochs=epochs,
+            batches_per_epoch=batches_per_epoch,
+            batch_size=batch_size,
+            patience=patience,
+            max_seconds=max_seconds,
+            seed=seed,
+        )
+        return cls(clf, device)
+
+    def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        scores: dict[str, np.ndarray] = {}
+        for pname, pool in split.processes.items():
+            logits = self.classifier.score_arrays(
+                pool.jet_features, pool.jet_mask, pool.evt_features, device=self.device
+            ).astype(np.float64)
+            probs = np.where(logits >= 0.0, 1.0 / (1.0 + np.exp(-logits)), np.exp(logits) / (1.0 + np.exp(logits)))
+            scores[pname] = probs
+        return scores
 
 
 class BinnedClassifierNuisanceModel:

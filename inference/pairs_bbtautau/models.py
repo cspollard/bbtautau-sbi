@@ -180,9 +180,17 @@ def _rational_quadratic_spline(
 
     # Shift softplus so zero raw parameter initializes derivative = 1.0
     deriv_shift = math.log(math.expm1(1.0 - min_derivative))
-    interior_d = min_derivative + F.softplus(unnorm_derivatives + deriv_shift)
-    ones = torch.ones(*interior_d.shape[:-1], 1, dtype=interior_d.dtype, device=interior_d.device)
-    derivatives = torch.cat([ones, interior_d, ones], dim=-1)
+    knot_d = min_derivative + F.softplus(unnorm_derivatives + deriv_shift)
+    if unnorm_derivatives.shape[-1] == num_bins + 1:
+        derivatives = knot_d
+    elif unnorm_derivatives.shape[-1] == num_bins - 1:
+        ones = torch.ones(*knot_d.shape[:-1], 1, dtype=knot_d.dtype, device=knot_d.device)
+        derivatives = torch.cat([ones, knot_d, ones], dim=-1)
+    else:
+        raise ValueError(
+            f"unnorm_derivatives last dim must be num_bins-1 ({num_bins - 1}) "
+            f"or num_bins+1 ({num_bins + 1}), got {unnorm_derivatives.shape[-1]}"
+        )
 
     knots = cumheights if inverse else cumwidths
     # Bin lookup via comparison sum (static shapes, no host sync on MPS)
@@ -248,6 +256,7 @@ class RationalQuadraticCoupling2D(nn.Module):
         num_blocks: int,
         num_bins: int,
         tail_bound: float,
+        free_boundary_derivatives: bool = False,
     ) -> None:
         super().__init__()
         if transform_dim not in (0, 1):
@@ -256,8 +265,9 @@ class RationalQuadraticCoupling2D(nn.Module):
         self.cond_dim = 1 - transform_dim
         self.num_bins = num_bins
         self.tail_bound = tail_bound
+        self.free_boundary_derivatives = bool(free_boundary_derivatives)
 
-        out_dim = 3 * num_bins - 1
+        out_dim = 3 * num_bins + 1 if self.free_boundary_derivatives else 3 * num_bins - 1
         self.in_proj = nn.Sequential(
             nn.Linear(1 + context_dim, hidden_dim),
             nn.SiLU(),
@@ -312,10 +322,12 @@ class RationalQuadraticCoupling2D(nn.Module):
 
 
 class ConditionalSplineFlow2D(nn.Module):
-    """2D conditional normalizing flow with standard Gaussian base distribution."""
+    """2D conditional normalizing flow with Gaussian or Uniform(-1, 1)^2 base distribution."""
 
-    def __init__(self, cond_in_dim: int, cfg: ModelConfig) -> None:
+    def __init__(self, cond_in_dim: int, cfg: ModelConfig, uniform_base: bool = False) -> None:
         super().__init__()
+        self.uniform_base = bool(uniform_base)
+        tail_bound = 1.0 if self.uniform_base else cfg.flow_tail_bound
         self.context_net = nn.Sequential(
             nn.Linear(cond_in_dim, cfg.context_hidden_dim),
             nn.SiLU(),
@@ -330,7 +342,8 @@ class ConditionalSplineFlow2D(nn.Module):
                     hidden_dim=cfg.flow_hidden_dim,
                     num_blocks=cfg.flow_num_blocks,
                     num_bins=cfg.flow_num_bins,
-                    tail_bound=cfg.flow_tail_bound,
+                    tail_bound=tail_bound,
+                    free_boundary_derivatives=self.uniform_base,
                 )
                 for i in range(cfg.flow_num_transforms)
             ]
@@ -344,7 +357,15 @@ class ConditionalSplineFlow2D(nn.Module):
         for transform in self.transforms:
             z, ld = transform.forward(z, ctx)
             total_logdet = total_logdet + ld
-        base_logp = -0.5 * (z.pow(2).sum(dim=-1) + 2.0 * math.log(2.0 * math.pi))
+        if self.uniform_base:
+            in_bounds = (z.abs() <= 1.0 + 1e-5).all(dim=-1)
+            base_logp = torch.where(
+                in_bounds,
+                torch.full_like(total_logdet, -math.log(4.0)),
+                torch.full_like(total_logdet, -1e6),
+            )
+        else:
+            base_logp = -0.5 * (z.pow(2).sum(dim=-1) + 2.0 * math.log(2.0 * math.pi))
         return base_logp + total_logdet
 
     @torch.no_grad()
@@ -357,7 +378,10 @@ class ConditionalSplineFlow2D(nn.Module):
         batch_size = cond.shape[0]
         ctx = self.context_net(cond)
         ctx_rep = ctx.unsqueeze(1).expand(batch_size, num_samples, -1)
-        z = torch.randn(batch_size, num_samples, 2, dtype=cond.dtype, device=cond.device)
+        if self.uniform_base:
+            z = torch.rand(batch_size, num_samples, 2, dtype=cond.dtype, device=cond.device) * 2.0 - 1.0
+        else:
+            z = torch.randn(batch_size, num_samples, 2, dtype=cond.dtype, device=cond.device)
         x = z
         for transform in reversed(self.transforms):
             x, _ = transform.inverse(x, ctx_rep)
@@ -393,19 +417,32 @@ class PairsModel(nn.Module):
         self.register_buffer("tbar_std", torch.ones(cfg.embed_dim, dtype=torch.float32))
         self.register_buffer("logn_mean", torch.zeros(1, dtype=torch.float32))
         self.register_buffer("logn_std", torch.ones(1, dtype=torch.float32))
+        self.register_buffer("logit_mu_enabled", torch.tensor(False, dtype=torch.bool))
+        self.register_buffer("mu_bounds", torch.tensor([0.0, 10.0], dtype=torch.float32))
         self.n_encoding_mode: str = "linear"
         self.stage1_n_max: float = 2.0
 
-    def reset_flow_head(self) -> None:
+    def reset_flow_head(self, uniform_base: bool = False) -> None:
         """Re-initialize the conditional normalizing flow head (used before Stage 3)."""
         device = self.theta_mean.device
         self.flow_head = ConditionalSplineFlow2D(
             cond_in_dim=self.cfg.embed_dim + 1,
             cfg=self.cfg,
+            uniform_base=uniform_base,
         ).to(device)
 
-    def set_theta_stats(self, theta_mean: torch.Tensor, theta_std: torch.Tensor) -> None:
-        """Update target standardization mean/std and physical-unit Jacobian constant."""
+    def set_theta_stats(
+        self,
+        theta_mean: torch.Tensor,
+        theta_std: torch.Tensor,
+        logit_mu: bool = False,
+        mu_min: float = 0.0,
+        mu_max: float = 10.0,
+    ) -> None:
+        """Update target standardization mean/std and optional logit transform on mu_HH."""
+        self.logit_mu_enabled.fill_(bool(logit_mu))
+        self.mu_bounds[0] = float(mu_min)
+        self.mu_bounds[1] = float(mu_max)
         self.theta_mean.copy_(theta_mean.to(self.theta_mean.device).float())
         self.theta_std.copy_(theta_std.to(self.theta_std.device).float())
         self.log_theta_std_sum.copy_(torch.log(self.theta_std).sum())
@@ -481,9 +518,22 @@ class PairsModel(nn.Module):
         return t_bar, counts
 
     def standardize_theta(self, theta_phys: torch.Tensor) -> torch.Tensor:
+        if bool(self.logit_mu_enabled.item()):
+            w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
+            u = ((theta_phys[..., 0] - self.mu_bounds[0]) / w).clamp(1e-4, 1.0 - 1e-4)
+            y0 = torch.log(u) - torch.log1p(-u)
+            z0 = (y0 - self.theta_mean[0]) / self.theta_std[0]
+            z1 = (theta_phys[..., 1] - self.theta_mean[1]) / self.theta_std[1]
+            return torch.stack([z0, z1], dim=-1)
         return (theta_phys - self.theta_mean) / self.theta_std
 
     def unstandardize_theta(self, theta_std: torch.Tensor) -> torch.Tensor:
+        if bool(self.logit_mu_enabled.item()):
+            w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
+            y0 = theta_std[..., 0] * self.theta_std[0] + self.theta_mean[0]
+            mu = self.mu_bounds[0] + w * torch.sigmoid(y0)
+            kl = theta_std[..., 1] * self.theta_std[1] + self.theta_mean[1]
+            return torch.stack([mu, kl], dim=-1)
         return theta_std * self.theta_std + self.theta_mean
 
     def log_prob_from_aggregates(
@@ -496,6 +546,11 @@ class PairsModel(nn.Module):
         ctx = self.build_context(t_bar, counts)
         theta_std = self.standardize_theta(theta_phys)
         logp_std = self.flow_head.log_prob(theta_std, ctx)
+        if bool(self.logit_mu_enabled.item()):
+            w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
+            u = ((theta_phys[..., 0] - self.mu_bounds[0]) / w).clamp(1e-4, 1.0 - 1e-4)
+            log_jac_logit = -torch.log(w) - torch.log(u) - torch.log1p(-u)
+            return logp_std + log_jac_logit - self.log_theta_std_sum
         return logp_std - self.log_theta_std_sum
 
     def nll_from_aggregates(
