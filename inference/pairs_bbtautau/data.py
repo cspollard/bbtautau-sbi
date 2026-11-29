@@ -1,4 +1,34 @@
-"""CSV loading, physics event selection, caching, splitting, and feature engineering."""
+"""Event data: Rivet CSV parsing, selection, .npz caching, feature engineering and splitting.
+
+Inputs: one CSV per process (``HH``, ``top``, ``DYbb``, ``ZH``, ``higgs``) written by
+``rivet/tautaujets.cc`` -- one row per jet: ``eventnumber, btagged, ctagged, tautagged, px, py, pz``
+plus weight columns, selected by header name -- and an optional ``<name>.csv.meta`` with
+``n_gen=<events generated>`` (otherwise ``max(eventnumber) + 1`` is used).
+
+Selection (``parse_and_select_process``): exactly 2 b-tagged jets and exactly 2 tau-tagged
+(non-b) jets, applied on the full jet list; no mass-window cut is applied here. Jets are then
+pT-sorted and padded/truncated to ``max_jets``. Weights are cross sections in pb scaled by
+``lumi / n_gen`` (shape (N, 1) for backgrounds, (N, 3) for HH in the
+(kl=1, kl=0, kl=2) basis; any three kappa_lambda weight columns are mapped onto it by exact
+quadratic interpolation, see ``_read_weight_columns``).
+
+Caching: ``load_or_build_process_cache`` stores the selected arrays in
+``<cache_dir>/bbtautau_2b2tau_maxjets<J>_lumi<L>.npz``. The cache is NOT invalidated when a CSV or
+``.meta`` changes -- delete it after regenerating inputs.
+
+Features (``JET_FEATURE_NAMES``, ``EVENT_FEATURE_NAMES``):
+  * per jet (11): btagged, ctagged, tautagged, log(pT/50), eta, cos(phi), sin(phi), log(|p|/50),
+    px/100, py/100, pz/100;
+  * per event (16): log(m_bbtt/300), m_bbtt/300, m_bb/125, m_tautau/100, log((pT_bb+1)/100),
+    log((pT_tautau+1)/100), log((pT_bbtautau+1)/50), dR_bb, dR_tautau, |dphi(bb, tautau)|,
+    log(HT/200), n_jets/5 and log(pT/50) of the leading/subleading b- and tau-jets;
+    all computed from the unclipped jet collection.
+Both are standardised with ``FeatureStats`` (fit on train_s1 + train_s3 only; binary tag columns left as 0/1).
+
+Splitting (``build_splits``): each process is split into disjoint ``train_s1 / train_s3 / val / test``
+pools (default 35/25/20/20, ``DataConfig.split_seed``) and weights are multiplied by
+``n_total / n_split`` so that every pool preserves the process yield.
+"""
 
 from __future__ import annotations
 
@@ -47,7 +77,11 @@ EVENT_FEATURE_NAMES = (
 
 @dataclass
 class ProcessData:
-    """Selected MC events for a single physics process before split/standardization."""
+    """Selected MC events for a single physics process before split/standardization.
+
+    ``weights`` already include ``lumi / n_gen``; ``n_csv_events`` counts events present in the CSV
+    (events failing the Rivet preselection are absent but counted in ``n_gen``).
+    """
 
     name: str
     raw_jets: np.ndarray  # (N_evt, max_jets, 6) float32: btag, ctag, tautag, px, py, pz
@@ -59,6 +93,7 @@ class ProcessData:
 
     @property
     def num_events(self) -> int:
+        """Number of selected events."""
         return int(self.raw_jets.shape[0])
 
 
@@ -72,6 +107,7 @@ class FeatureStats:
     evt_std: np.ndarray   # (F_evt,) float32
 
     def to_dict(self) -> dict[str, np.ndarray]:
+        """Plain dict of the four arrays (for checkpointing)."""
         return {
             "jet_mean": self.jet_mean,
             "jet_std": self.jet_std,
@@ -81,6 +117,7 @@ class FeatureStats:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "FeatureStats":
+        """Inverse of ``to_dict``."""
         return cls(
             jet_mean=np.asarray(d["jet_mean"], dtype=np.float32),
             jet_std=np.asarray(d["jet_std"], dtype=np.float32),
@@ -102,12 +139,13 @@ class SplitProcessPool:
 
     @property
     def num_events(self) -> int:
+        """Number of events in this pool."""
         return int(self.jet_features.shape[0])
 
 
 @dataclass
 class SplitDataset:
-    """All processes in a single split (train, val, or test)."""
+    """All processes in a single split (``train_s1``, ``train_s3``, ``val`` or ``test``)."""
 
     split_name: str
     processes: dict[str, SplitProcessPool]
@@ -115,6 +153,7 @@ class SplitDataset:
     signal: str
 
     def process_names(self) -> list[str]:
+        """Background names followed by the signal name."""
         return list(self.backgrounds) + [self.signal]
 
 
@@ -374,9 +413,16 @@ def parse_and_select_process(
     max_jets: int = 12,
     lumi_pb_inv: float = 100_000.0,
 ) -> ProcessData:
-    """Load a Rivet CSV file, apply the exactly-2b+2tau tag-count selection (no mass cuts), and normalize weights.
+    """Load a Rivet CSV, apply the exactly-2b+2tau tag-count selection (no mass cuts) and normalise weights.
 
-    Columns are selected by header name, never by position (see `_read_weight_columns`).
+    Args:
+        csv_path: ``<name>.csv``; ``<name>.csv.meta`` (``n_gen=``) is read if present.
+        name: process name stored in the result.
+        max_jets: jets kept per event after pT sorting (padded with masked zeros).
+        lumi_pb_inv: luminosity in pb^-1; weights become ``lumi / n_gen * weight``.
+
+    Columns are selected by header name, never by position (see ``_read_weight_columns``).
+    Raises ``ValueError`` on missing columns, non-increasing event numbers or a missing ``n_gen``.
     """
     with open(csv_path) as fh:
         header = [h.strip() for h in fh.readline().split(",")]
@@ -474,7 +520,11 @@ def parse_and_select_process(
 
 
 def load_or_build_process_cache(cfg: DataConfig) -> dict[str, ProcessData]:
-    """Load selected process arrays from .npz cache or build from CSV files."""
+    """Return ``{process: ProcessData}`` for ``cfg.backgrounds + [cfg.signal]``.
+
+    Reads ``cfg.cache_dir/bbtautau_2b2tau_maxjets<J>_lumi<L>.npz`` if it exists (without checking
+    that the CSVs are unchanged); otherwise parses ``cfg.data_dir/<name>.csv`` and writes the cache.
+    """
     cfg.cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cfg.cache_dir / f"bbtautau_2b2tau_maxjets{cfg.max_jets}_lumi{int(round(cfg.lumi_pb_inv))}.npz"
     proc_names = list(cfg.backgrounds) + [cfg.signal]
@@ -520,7 +570,12 @@ def build_splits(
     processes: dict[str, ProcessData],
     cfg: DataConfig,
 ) -> tuple[dict[str, SplitDataset], FeatureStats]:
-    """Split each process into disjoint train_s1/train_s3/val/test pools with compensated weights."""
+    """Split each process into disjoint train_s1/train_s3/val/test pools with compensated weights.
+
+    Returns ``(splits, feature_stats)``: ``splits`` maps split name -> ``SplitDataset``; the
+    ``FeatureStats`` used to standardise every pool are fit on train_s1 + train_s3 only. Weights in
+    each pool are scaled by ``n_process / n_pool`` so pool yields equal the full-sample yield.
+    """
     cfg.validate()
     rng = np.random.default_rng(cfg.split_seed)
 

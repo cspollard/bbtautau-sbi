@@ -1,4 +1,17 @@
-"""Evaluation metrics for amortized Bayesian inference: NLL, RMAE, and ACAUC."""
+"""Evaluation metrics for posteriors over theta = (mu_HH, kappa_lambda).
+
+* ``evaluate_stage3_model``: test NLL (physical units; the uniform-prior baseline is
+  ``prior.prior_nll``), MAE and range-normalised MAE (RMAE = MAE / prior width) of the posterior mean,
+  and calibration via ACAUC -- the area between the empirical coverage curve and the diagonal
+  (0 = perfectly calibrated), for the 2D HPD region and for each central 1D marginal interval.
+  Returns an ``EvaluationResults``.
+* ``compute_empirical_coverage_1d`` / ``compute_empirical_coverage_2d_hpd``: the coverage + ACAUC
+  building blocks (also used for the grid-based baselines in ``benchmarks.py``).
+* ``compute_mu_upper_limits_and_q0`` / ``calibrate_discovery_significance``: Bayesian 95 percent upper
+  limits on mu and the discovery statistic q0 = 2 (ln p_max - ln p(mu=0)) from a 1D log p(mu | X) on a
+  grid, and its empirical calibration against background-only (mu = 0) toys, which removes the
+  mu >= 0 boundary bias of the raw Z0 = sqrt(q0). Used by ``run_binned_classifier.py``.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +26,13 @@ from .physics import UniformPrior2D
 
 @dataclass
 class EvaluationResults:
-    """Summary metrics and per-test-dataset predictions."""
+    """Summary metrics and per-test-dataset predictions.
+
+    Scalars: ``test_nll`` (physical units, mean over test sets), ``prior_nll`` (uniform-prior baseline),
+    MAE / RMAE per parameter (``rmae_mean`` is their average), and the three ACAUC values.
+    Arrays: ``alpha_grid`` and the matching empirical coverage curves ``cov_*``; per-set
+    ``theta_true`` (n, 2), posterior ``theta_mean`` / ``theta_std`` (n, 2) and ``n_events`` (n,).
+    """
 
     test_nll: float
     prior_nll: float
@@ -81,7 +100,14 @@ def evaluate_stage3_model(
     num_acauc_levels: int = 100,
     batch_size: int = 256,
 ) -> EvaluationResults:
-    """Evaluate a trained PAIRS Stage 3 model on cached test aggregates."""
+    """Evaluate a trained PAIRS model on cached test aggregates.
+
+    Args:
+        agg_test: dict with ``theta`` (n, 2), ``T_bar`` (n, l) and ``N`` (n,) as produced by Stage 2.
+        num_samples: posterior samples per set, used for the posterior mean/std, MAE and coverage
+            (the NLL is exact, not sample based).
+        num_acauc_levels: points on the credible-level grid in [0, 1].
+    """
     model.eval()
     thetas = torch.from_numpy(agg_test["theta"]).float()
     t_bars = torch.from_numpy(agg_test["T_bar"]).float()
@@ -169,7 +195,8 @@ def compute_mu_upper_limits_and_q0(
         cred_level: Posterior credible level for the upper limit (default 0.95).
 
     Returns:
-        (upper_limits, q0, z0_raw), each of shape (n_sets,).
+        (upper_limits, q0, z0_raw), each of shape (n_sets,), with
+        q0 = max(2 (max_mu ln p - ln p(mu=0)), 0) and z0_raw = sqrt(q0).
     """
     lp = np.asarray(logp_mu, dtype=np.float64)
     grid = np.asarray(mu_grid, dtype=np.float64)

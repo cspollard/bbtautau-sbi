@@ -1,4 +1,12 @@
-"""Diagnostic visualizations for PAIRS bb-tautau inference."""
+"""Diagnostic figures written by ``run_pipeline.py`` into ``<output-dir>/figs/``.
+
+Each ``plot_*`` function saves PNG(s) in ``out_dir`` and returns the path(s):
+``plot_loss_curves`` -> stage1_loss.png / stage3_loss.png (train/val NLL vs the prior baseline);
+``plot_yields_vs_kl`` -> yields_vs_kl.png; ``plot_posterior_contours`` -> posterior_sm.png and
+posterior_contours_grid.png (68/95 percent HPD contours for the fixed benchmark pseudo-experiments from
+Stage 2); ``plot_predicted_vs_true`` -> predicted_vs_true.png (posterior mean vs truth and pulls);
+``plot_calibration_acauc`` -> calibration_acauc.png (coverage vs credible level, ACAUC annotated).
+"""
 
 from __future__ import annotations
 
@@ -28,7 +36,11 @@ def plot_loss_curves(
     prior_nll: float,
     out_dir: Path,
 ) -> list[Path]:
-    """Plot Stage 1 and Stage 3 training & validation NLL curves."""
+    """Plot Stage 1 and Stage 3 train/val NLL curves (either history may be None/empty and is then skipped).
+
+    ``prior_nll`` is the Stage 3 baseline; Stage 1 uses ``hist_s1["prior_nll"]`` when present (it
+    corresponds to the widened Stage 1 prior). Returns the written paths.
+    """
     paths: list[Path] = []
     if hist_s1 and hist_s1.get("epoch"):
         s1_prior = float(hist_s1.get("prior_nll", prior_nll))
@@ -176,7 +188,12 @@ def plot_posterior_contours(
     device: torch.device,
     out_dir: Path,
 ) -> list[Path]:
-    """Plot 2D posterior contours for SM and benchmark pseudo-experiments."""
+    """Plot 2D posterior contours (68 and 95 percent HPD) for the benchmark pseudo-experiments.
+
+    ``bench_agg`` is the ``agg_benchmarks`` dict from Stage 2 (``theta``, ``T_bar``, ``N``); the
+    benchmark point closest to (mu, kl) = (1, 1) gets its own figure (titled "Nearest-to-SM" unless it is exactly the SM).
+    Returns the written paths (empty if there are no benchmark points).
+    """
     paths: list[Path] = []
     n_bench = int(bench_agg["theta"].shape[0])
     if n_bench == 0:
@@ -300,7 +317,7 @@ def plot_predicted_vs_true(
     prior_cfg: PriorConfig,
     out_dir: Path,
 ) -> Path:
-    """Plot predicted posterior mean vs true and standardized pulls for both parameters."""
+    """Plot posterior mean vs true value and standardised pulls (mean - true) / std for mu_HH and kappa_lambda."""
     fig, axes = plt.subplots(2, 2, figsize=(10.5, 8.8))
 
     labels = ["$\\mu_{HH}$", "$\\kappa_\\lambda$"]
@@ -349,7 +366,7 @@ def plot_calibration_acauc(
     eval_res: EvaluationResults,
     out_dir: Path,
 ) -> Path:
-    """Plot empirical coverage vs nominal credibility alpha and annotate ACAUC."""
+    """Plot empirical coverage vs nominal credibility alpha (2D HPD and both marginals) and annotate ACAUC."""
     fig, ax = plt.subplots(figsize=(6.0, 5.6))
     a = eval_res.alpha_grid
     ax.plot(a, a, "k--", lw=1.4, label="Perfect calibration")

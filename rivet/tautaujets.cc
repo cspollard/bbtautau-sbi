@@ -1,3 +1,18 @@
+// tautaujets: Rivet analysis writing particle-level jets to a CSV file for the PAIRS inference code.
+//
+// Usage (via rivet/runPythiaRivet.sh, which writes the Pythia card):
+//   Rivet:analyses = {tautaujets:csvname=<name>.csv:weighted=<true|false>:nominalkl=<kl>:weightscale=<x>}
+// Options: csvname (required); weighted (true for MadGraph-reweighted HH samples: one weight column
+//   per kappa_lambda point); nominalkl (kappa_lambda of the sample, default 1; names the nominal weight
+//   column); weightscale (default 1.0, multiplies every weight column).
+// Jets: anti-kT R = 0.4 on visible final-state particles (|eta| < 5) after vetoing dressed prompt
+//   e/mu (pT > 25 GeV, |eta| < 2.5); kept if pT > 20 GeV and |eta| < 2.5, flagged btagged / ctagged /
+//   tautagged (tau-tag only if not b-tagged).
+// Preselection: events with < 4 jets, < 2 b-tagged or < 2 tau-tagged jets write no rows (but are
+//   still counted in n_gen).
+// Output: <csvname> with one row per jet: eventnumber,btagged,ctagged,tautagged,px,py,pz,<weight cols>
+//   (unweighted samples: weight_nom; weighted: weight_kl<nominalkl>, then weight_<name> for every
+//   other HepMC weight whose name starts with "kl"); and <csvname>.meta containing n_gen=<events processed>.
 // -*- C++ -*-
 #include "Rivet/Analysis.hh"
 #include "Rivet/AnalysisHandler.hh"

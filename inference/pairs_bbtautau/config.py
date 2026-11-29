@@ -1,4 +1,15 @@
-"""Configuration dataclasses and runtime utilities for PAIRS bb-tautau inference."""
+"""Configuration dataclasses and runtime helpers shared by every script.
+
+``PairsConfig`` bundles ``PriorConfig`` (uniform prior box), ``DataConfig`` (paths, luminosity,
+K-factor, 35/25/20/20 disjoint split ``train_s1/train_s3/val/test``), ``ModelConfig`` (embedder and
+flow sizes), ``TrainConfig`` (all Stage 1/2/3 and evaluation hyperparameters) and
+``NuisanceConfig`` (set-level nuisance mode and sigmas). Its defaults are the code defaults of
+``run_pipeline.py``; ``save_json`` / ``load_json`` round-trip it so that a run directory's
+``checkpoints/config.json`` fully describes the run for the downstream scripts.
+
+Also: ``resolve_device`` (cuda > mps > cpu for "auto") and ``seed_everything``.
+Units: luminosity is in pb^-1 (``lumi_pb_inv = 100_000`` is 100 fb^-1); cross sections in pb.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +36,7 @@ class PriorConfig:
     kl_max: float = 10.0
 
     def validate(self) -> None:
+        """Raise ``ValueError`` if an upper bound is not above its lower bound."""
         if self.mu_max <= self.mu_min:
             raise ValueError(f"Invalid mu bounds: [{self.mu_min}, {self.mu_max}]")
         if self.kl_max <= self.kl_min:
@@ -45,7 +57,13 @@ class PriorConfig:
 
 @dataclass
 class DataConfig:
-    """Dataset loading, event selection, disjoint splitting, and caching configuration."""
+    """Dataset loading, event selection, disjoint splitting, and caching configuration.
+
+    ``hh_k_factor`` multiplies the HH weights (LO -> higher order; the production run uses 3.0).
+    ``max_jets`` is the jet count kept per event (padded/truncated; event-level invariants use all
+    jets). The four ``*_frac`` fields define the disjoint MC pools (Stage 1 training, Stage 3
+    aggregate training, validation, test), drawn with ``split_seed``.
+    """
 
     data_dir: Path = DEFAULT_INFERENCE_DIR
     cache_dir: Path = DEFAULT_INFERENCE_DIR / "cache"
@@ -63,6 +81,7 @@ class DataConfig:
     signal: str = "HH"
 
     def validate(self) -> None:
+        """Check split fractions sum to 1, lumi > 0 and max_jets >= 4 (needed for the 2b+2tau selection)."""
         total = self.stage1_train_frac + self.stage3_train_frac + self.val_frac + self.test_frac
         if abs(total - 1.0) > 1e-6:
             raise ValueError(f"Split fractions must sum to 1.0, got {total}")
@@ -74,7 +93,13 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    """Architecture hyperparameters for PAIRS embedder and conditional spline flow."""
+    """Architecture hyperparameters for PAIRS embedder and conditional spline flow.
+
+    ``embed_dim`` is the embedding size l (default 16; the production run uses 256). ``jet_*``
+    size the jet projection and Set Transformer, ``event_*`` the event-fusion residual MLP;
+    ``flow_*`` the coupling layers (rational-quadratic spline with ``flow_num_bins`` bins on
+    ``[-flow_tail_bound, flow_tail_bound]``), ``context_hidden_dim`` the context network.
+    """
 
     embed_dim: int = 16
     jet_hidden_dim: int = 64
@@ -92,7 +117,15 @@ class ModelConfig:
 
 @dataclass
 class TrainConfig:
-    """Training and evaluation hyperparameters for Stages 1, 2, 3."""
+    """Training and evaluation hyperparameters for Stages 1, 2, 3.
+
+    Stage 1/3 optimise with AdamW, linear warmup (``*_warmup_frac``) then cosine decay, gradient
+    clipping and early stopping. ``stage1_mu_max`` (None = target prior) widens the mu_HH range for
+    Stage 1 and is meant for ``stage1_importance_weighted=False``. ``stage3_on_the_fly`` draws
+    ``stage3_batches_per_epoch`` fresh aggregate batches per epoch when the Stage 2 sampler is
+    available (same process as Stage 2), else the cached ``agg_train`` sets are used.
+    ``stage3_uniform_base`` / ``stage3_logit_mu`` select the bounded-support flow variants.
+    """
 
     seed: int = 123
     device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
@@ -143,7 +176,12 @@ class TrainConfig:
 
 @dataclass
 class NuisanceConfig:
-    """Set-level nuisance parameter configuration."""
+    """Set-level nuisance parameter configuration.
+
+    ``mode``: ``stat_only`` (none), ``norm`` (log-normal process-rate multipliers with
+    ``log_sigmas``) or ``norm_shape`` (norm + JES/TES/JER shape nuisances with ``jes_sigma``,
+    ``tes_sigma``, ``jer_sigma``). See ``physics.build_nuisance_model``.
+    """
 
     mode: Literal["stat_only", "norm", "norm_shape"] = "stat_only"
     # Log-normal standard deviations on process normalizations:
@@ -176,10 +214,12 @@ class PairsConfig:
     output_dir: Path = DEFAULT_INFERENCE_DIR / "outputs"
 
     def validate(self) -> None:
+        """Validate the prior and data sub-configs (nuisance/train settings are not checked here)."""
         self.prior.validate()
         self.data.validate()
 
     def save_json(self, path: Path) -> None:
+        """Write the full config as JSON (Paths as strings), creating parent directories."""
         path.parent.mkdir(parents=True, exist_ok=True)
         raw = asdict(self)
 
@@ -196,6 +236,7 @@ class PairsConfig:
 
     @classmethod
     def load_json(cls, path: Path) -> "PairsConfig":
+        """Inverse of ``save_json``; a missing ``nuisance`` block falls back to ``NuisanceConfig()``."""
         raw = json.loads(path.read_text())
         data_dict = raw["data"]
         data_dict["data_dir"] = Path(data_dict["data_dir"])

@@ -1,4 +1,20 @@
-"""PAIRS Three-Stage Pipeline: Stage 1 (N in {1,2}), Stage 2 (Caching), Stage 3 (Dataset Head)."""
+"""The three PAIRS training stages plus checkpoint I/O.
+
+* ``train_stage1``: jointly train the per-event embedder t_omega and the flow head on tiny sets
+  (N in {1, M}, mean-pooled), optionally with importance weights / per-event importance sampling.
+  Writes ``<output_dir>/checkpoints/stage1_best.pt`` (best validation NLL, early stopping).
+* ``run_stage2``: freeze t_omega, embed every MC event once and cache Poisson-drawn dataset
+  aggregates (theta, T_bar, N, N_hh) for train (from ``train_s3``), val and test, plus a few fixed
+  benchmark points. Writes ``<output_dir>/stage2_cache/``.
+* ``train_stage3``: re-initialise (by default) and train the flow head on (T_bar, N) with t_omega
+  frozen, either from the cached train aggregates or on the fly from a
+  ``VectorizedAggregateSampler``. Writes ``checkpoints/stage3_best.pt``.
+* ``save_checkpoint`` / ``load_checkpoint``: model weights + feature statistics, with
+  ``config.json`` written next to the checkpoint so downstream scripts can rebuild the config.
+
+All stages take a ``PairsConfig`` (see ``config.py``); the LR schedule is linear warmup followed
+by cosine decay (``_build_warmup_cosine_scheduler``).
+"""
 
 from __future__ import annotations
 
@@ -51,6 +67,10 @@ def save_checkpoint(
     feature_stats: FeatureStats,
     extra: dict[str, Any] | None = None,
 ) -> None:
+    """Save ``model`` + ``feature_stats`` (+ free-form ``extra``, e.g. stage/history) to ``path``.
+
+    Also writes ``cfg`` as ``config.json`` in the same directory (overwritten by every save).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model_state_dict": model.state_dict(),
@@ -72,6 +92,12 @@ def load_checkpoint(
     prior: UniformPrior2D,
     device: torch.device,
 ) -> tuple[PairsModel, dict[str, Any]]:
+    """Rebuild a ``PairsModel`` from ``path`` using ``cfg.model`` and the prior's theta moments.
+
+    Restores the N-encoding mode and uniform-base flag stored in the checkpoint, loads weights
+    non-strictly (prints a warning for missing/unexpected keys) and returns ``(model, extra)``
+    where ``extra`` is the dict given to ``save_checkpoint`` (``stage``, ``best_epoch``, ``history``).
+    """
     ckpt = torch.load(path, map_location=device, weights_only=False)
     theta_mean = torch.tensor(prior.mean, dtype=torch.float32, device=device)
     theta_std = torch.tensor(prior.std, dtype=torch.float32, device=device)
@@ -129,7 +155,20 @@ def train_stage1(
     nuisance_model: NuisanceModel | None = None,
     importance_sampler: EventImportanceSampler | None = None,
 ) -> dict[str, Any]:
-    """Stage 1: Jointly pretrain per-event embedder t_omega and flow head at N in {1, 2}."""
+    """Stage 1: jointly pretrain the per-event embedder t_omega and the flow head on sets with N in {1, M}.
+
+    Sets are drawn by ``ProcessSampler`` from ``train_split`` with theta ~ the prior (or a prior with
+    mu_max widened to ``train.stage1_mu_max``) and psi ~ ``nuisance_model``; a fraction
+    ``stage1_n2_frac`` has N = M = ``stage1_m_max``, the rest N = 1. The loss is the NLL of
+    theta (standardised, physical-unit Jacobian included), importance-weighted when
+    ``stage1_importance_weighted`` or when per-event importance scores are active. Early stopping
+    uses fixed validation sets built from ``val_split``.
+
+    If ``importance_sampler`` is None and ``stage1_clf_is`` is set, a
+    ``NominalClassifierImportanceSampler`` is fitted first. The best checkpoint is saved to
+    ``cfg.output_dir/checkpoints/stage1_best.pt`` and loaded back into ``model``.
+    Returns the history dict (epoch, train_nll, val_nll, lr, prior_nll).
+    """
     nuis = nuisance_model or StatOnlyNuisanceModel()
     tcfg = cfg.train
     if importance_sampler is None and tcfg.stage1_clf_is:
@@ -385,10 +424,17 @@ def run_stage2(
     nuisance_model: NuisanceModel | None = None,
     feature_stats: FeatureStats | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Stage 2: Freeze embedder, compute per-event embeddings, and cache dataset aggregates.
+    """Stage 2: freeze the embedder, embed all events once, and cache dataset aggregates.
 
-    Uses `train_s3` (disjoint from Stage 1's `train_s1`) to generate `agg_train` so that
-    Stage 3 receives strictly out-of-sample embeddings matching `val` and `test`.
+    Uses ``train_s3`` (disjoint from Stage 1's ``train_s1``) to generate ``agg_train`` so that
+    Stage 3 receives strictly out-of-sample embeddings matching ``val`` and ``test``. With
+    ``stage2_mc_bootstrap`` the train sets use Poisson(1) MC-weight bootstrap. If the nuisance
+    model has shape nuisances, a +/-1 sigma JES/TES embedding basis is precomputed.
+
+    Writes ``stage2_cache/{event_embeddings,agg_train,agg_val,agg_test,agg_benchmarks}.pt`` and
+    returns ``{"train", "val", "test", "benchmarks", "_train_agg_sampler"}`` where each aggregate dict
+    holds ``theta (n,2)``, ``T_bar (n,l)``, ``N`` and ``N_hh``; ``_train_agg_sampler`` is the
+    ``VectorizedAggregateSampler`` used for on-the-fly Stage 3 training.
     """
     nuis = nuisance_model or StatOnlyNuisanceModel()
     model.eval()
@@ -533,7 +579,17 @@ def train_stage3(
     device: torch.device,
     train_agg_sampler: VectorizedAggregateSampler | None = None,
 ) -> dict[str, list[float]]:
-    """Stage 3: Freeze t_omega and train dataset-wide conditional NF head on cached aggregates."""
+    """Stage 3: freeze t_omega and train the dataset-level flow head q(theta | T_bar, N).
+
+    The head is re-initialised unless ``stage3_reinit_head`` is False (always when
+    ``stage3_uniform_base``), theta standardisation is reset to the target prior (or the
+    Uniform(-1, 1)^2 / logit-mu mapping), and T_bar / log(N+1) standardisation is fitted on
+    ``agg_train``. If ``stage3_on_the_fly`` and ``train_agg_sampler`` is given, each epoch draws
+    ``stage3_batches_per_epoch`` fresh batches from it; otherwise it trains on the cached
+    ``agg_train`` sets (with a warning in the former case). Early stopping on ``agg_val``;
+    best model saved to ``cfg.output_dir/checkpoints/stage3_best.pt`` and loaded back into ``model``.
+    Returns the history dict (epoch, train_nll, val_nll, lr).
+    """
     tcfg = cfg.train
     model.to(device)
     model.embedder.eval()

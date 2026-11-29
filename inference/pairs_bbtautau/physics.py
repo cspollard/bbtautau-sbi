@@ -1,4 +1,27 @@
-"""Physics model, quadratic kappa_lambda reweighting, extensible nuisances, and sampling."""
+"""Physics model: HH kappa_lambda reweighting, prior, nuisances and pseudo-experiment samplers.
+
+* kappa_lambda dependence: the HH weight is exactly quadratic in kl, so every event stores weights
+  at kl = 1, 0, 2 (columns "nom", "kl0", "kl2") and ``hh_reweight_coefficients`` /
+  ``compute_hh_weights`` evaluate w(mu_HH, kl) = mu * sum_j c_j(kl) w_j (``--k-factor`` is applied by the
+  samplers).
+* ``UniformPrior2D``: uniform prior on (mu_HH, kl) with standardisation helpers and the
+  uniform-prior baseline NLL ``prior_nll = log(range_mu * range_kl)``.
+* Nuisances (``NuisanceModel`` interface): ``StatOnlyNuisanceModel`` (none),
+  ``LogNormalNormNuisanceModel`` (log-normal rate multipliers per process, psi = exp(sigma z)) and
+  ``CombinedNormAndShapeNuisanceModel`` (adds JES / TES scale factors and a JER smearing width,
+  applied to raw jet momenta by ``apply_shape_nuisance_to_raw_jets``). ``build_nuisance_model``
+  maps a ``NuisanceConfig`` to the right class.
+* ``ProcessSampler``: draws events from one split. Stage 1 small sets (N in {1, M}) either from the
+  per-theta mixture (``sample_small_sets_batch``) or from a fixed 50/50 bkg/HH proposal with exact
+  importance weights (``sample_small_sets_importance_weighted``; handles signed weights, nuisances
+  and optional per-event importance scores from an ``EventImportanceSampler``, which use a
+  defensive mixture q = p/2 + q_score/2 with q_score proportional to p * score).
+* ``VectorizedAggregateSampler``: Stage 2 / Stage 3 pseudo-datasets. Per set it draws Poisson
+  multiplicities for every MC event (optionally with Poisson(1) MC-weight bootstrap) and returns the mean
+  of the selected events' cached embeddings, T_bar, together with N and N_hh.
+
+Event arrays live in ``data.SplitDataset``; all weights are in expected events at the configured luminosity.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +37,10 @@ from .data import FeatureStats, SplitDataset, featurize_raw_jets
 
 
 def hh_reweight_coefficients(kappa_lambda: np.ndarray | float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return quadratic Lagrange weights (c_nom [kl=1], c_kl0 [kl=0], c_kl2 [kl=2])."""
+    """Quadratic Lagrange coefficients (c_nom [kl=1], c_kl0 [kl=0], c_kl2 [kl=2]) at ``kappa_lambda``.
+
+    They satisfy c_nom + c_kl0 + c_kl2 = 1 and reproduce the three input points exactly.
+    """
     kl = np.asarray(kappa_lambda, dtype=np.float64)
     c_kl0 = 0.5 * (kl - 1.0) * (kl - 2.0)
     c_nom = kl * (2.0 - kl)
@@ -50,7 +76,11 @@ def compute_hh_weights(
 
 
 class UniformPrior2D:
-    """Uniform 2D prior over theta = (mu_HH, kappa_lambda) with standardization helpers."""
+    """Uniform 2D prior over theta = (mu_HH, kappa_lambda) with standardization helpers.
+
+    Attributes: ``low``/``high``/``ranges`` (2,), ``mean`` and ``std`` (= range / sqrt(12)) used to
+    standardise the flow targets, ``prior_nll`` = log(range_mu * range_kl) (the NLL of the prior itself).
+    """
 
     def __init__(self, cfg: PriorConfig) -> None:
         cfg.validate()
@@ -69,7 +99,10 @@ class UniformPrior2D:
         rng: np.random.Generator,
         mu_max_override: float | None = None,
     ) -> np.ndarray:
-        """Draw n samples of (mu_HH, kappa_lambda) in physical units, shape (n, 2)."""
+        """Draw n samples of (mu_HH, kappa_lambda) in physical units, shape (n, 2) float32.
+
+        ``mu_max_override`` replaces the upper mu bound (used for widened Stage 1 / NRE-oracle ranges).
+        """
         high = self.high.copy()
         if mu_max_override is not None:
             high[0] = float(mu_max_override)
@@ -77,12 +110,15 @@ class UniformPrior2D:
         return (self.low + u * (high - self.low)).astype(np.float32)
 
     def standardize_np(self, theta: np.ndarray) -> np.ndarray:
+        """(theta - mean) / std for theta of shape (..., 2)."""
         return ((theta.astype(np.float64) - self.mean) / self.std).astype(np.float32)
 
     def unstandardize_np(self, theta_std: np.ndarray) -> np.ndarray:
+        """Inverse of ``standardize_np``."""
         return (theta_std.astype(np.float64) * self.std + self.mean).astype(np.float32)
 
     def in_bounds(self, theta: np.ndarray) -> np.ndarray:
+        """Boolean mask, True where theta (..., 2) lies inside the prior box."""
         return np.all((theta >= self.low) & (theta <= self.high), axis=-1)
 
 
@@ -93,15 +129,18 @@ class NuisanceSample:
     values: dict[str, np.ndarray]
 
     def slice(self, idx: int) -> dict[str, float]:
+        """The nuisance values of set ``idx`` as ``{name: float}``."""
         return {k: float(v[idx]) for k, v in self.values.items()}
 
 
 class NuisanceModel(ABC):
     """Extensible interface for set-level nuisance parameters psi.
 
-    Future nuisances (e.g. per-background normalization uncertainties, JES/JER energy-scale
-    shifts affecting jet momenta and acceptance) can subclass NuisanceModel and plug into
-    DatasetSimulator without altering the PAIRS embedder, aggregator, or normalizing flow.
+    New nuisances subclass this and plug into ``ProcessSampler`` / ``VectorizedAggregateSampler``
+    without altering the PAIRS embedder, aggregator, or normalizing flow. psi is sampled per set
+    from its prior; rate nuisances enter through ``process_rate_multiplier``, shape nuisances
+    (``has_shape_nuisances() == True``) additionally need ``jes_scale`` / ``tes_scale`` /
+    ``jer_scale`` entries.
     """
 
     @abstractmethod
@@ -139,7 +178,11 @@ class StatOnlyNuisanceModel(NuisanceModel):
 
 
 class LogNormalNormNuisanceModel(NuisanceModel):
-    """Log-normal normalization nuisances psi_p = exp(sigma_p * z_p), z_p ~ N(0, 1)."""
+    """Log-normal normalization nuisances psi_p = exp(sigma_p * z_p), z_p ~ N(0, 1).
+
+    ``log_sigmas`` maps process name -> sigma (``NuisanceConfig`` defaults: top/DYbb/ZH 0.5,
+    higgs 0.2, HH 0.06). Processes not listed are not scaled.
+    """
 
     def __init__(self, log_sigmas: dict[str, float]) -> None:
         self.log_sigmas = {str(k): float(v) for k, v in log_sigmas.items()}
@@ -175,7 +218,16 @@ def apply_shape_nuisance_to_raw_jets(
     jer_sigma: np.ndarray | float = 0.0,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
-    """Apply JES (non-tau jets), TES (tau jets), and optional JER smearing to raw_jets (N, J, 6)."""
+    """Scale jet momenta: JES for non-tau jets, TES for tau jets, plus optional JER smearing.
+
+    Args:
+        raw_jets: (N, J, 6) columns (btag, ctag, tautag, px, py, pz); jet_mask: (N, J) bool.
+        jes_scale, tes_scale: multiplicative scale per set (N,) or scalar.
+        jer_sigma: Gaussian smearing width per set (N,) or scalar; applied only if ``rng`` is given
+            (factor max(0, 1 + sigma * N(0, 1)) per jet).
+
+    Returns a scaled copy of ``raw_jets``.
+    """
     out = raw_jets.copy()
     is_b = jet_mask & (out[..., 0] == 1.0)
     is_tau = jet_mask & (out[..., 2] == 1.0) & (~is_b)
@@ -201,7 +253,11 @@ def apply_shape_nuisance_to_raw_jets(
 
 
 class CombinedNormAndShapeNuisanceModel(LogNormalNormNuisanceModel):
-    """Tier 1 log-normal normalizations + Tier 2 JES/TES/JER shape nuisances."""
+    """Log-normal rate nuisances plus JES/TES/JER shape nuisances.
+
+    Extra psi entries per set: ``jes_scale = exp(jes_sigma z)``, ``tes_scale = exp(tes_sigma z)`` and
+    ``jer_scale = jer_sigma |z|`` (the JER smearing width).
+    """
 
     def __init__(
         self,
@@ -230,7 +286,7 @@ class CombinedNormAndShapeNuisanceModel(LogNormalNormNuisanceModel):
 
 
 def build_nuisance_model(cfg: NuisanceConfig) -> NuisanceModel:
-    """Instantiate the configured NuisanceModel."""
+    """Instantiate the ``NuisanceModel`` selected by ``cfg.mode`` (stat_only / norm / norm_shape)."""
     if cfg.mode == "stat_only":
         return StatOnlyNuisanceModel()
     if cfg.mode == "norm":
@@ -249,8 +305,11 @@ def build_nuisance_model(cfg: NuisanceConfig) -> NuisanceModel:
 class EventImportanceSampler(Protocol):
     """User-pluggable per-event importance scorer for Stage 1 training.
 
-    Implementations return a dict mapping each process name in `split.processes`
-    to a 1D non-negative array of per-event importance scores.
+    Implementations return a dict mapping each process name in ``split.processes``
+    to a 1D non-negative array of per-event importance scores (one entry per event in the pool);
+    ``ProcessSampler`` turns them into a defensive proposal q = p/2 + q_score/2 with
+    q_score proportional to p * score and corrects with weights p / q. See
+    ``benchmarks.NominalClassifierImportanceSampler`` and ../Importance.md.
     """
 
     def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
@@ -258,7 +317,18 @@ class EventImportanceSampler(Protocol):
 
 
 class ProcessSampler:
-    """Vectorized event sampler for a single split (train, val, or test)."""
+    """Vectorized event sampler for a single split (train_s1, train_s3, val or test).
+
+    Args:
+        split: the event pools to sample from.
+        nuisance_model: rate / shape nuisances (default: stat-only).
+        hh_k_factor: multiplies the HH weights.
+        feature_stats: required for shape nuisances (to re-featurise shifted jets).
+        event_scores: optional per-event importance scores (see ``EventImportanceSampler``).
+
+    Attributes of note: ``bkg_yields`` (expected events per background), ``hh_weights`` (M_hh, 3)
+    K-factor-scaled weights in the (kl=1, 0, 2) basis, ``backgrounds``, ``signal``.
+    """
 
     def __init__(
         self,
@@ -328,6 +398,7 @@ class ProcessSampler:
             self.hh_env_prop_iw = p_env / np.maximum(q_env, 1e-12)
 
     def total_bkg_yield(self, psi: dict[str, float] | None = None) -> float:
+        """Expected total background events, with the nuisance rate multipliers of ``psi`` applied."""
         return sum(
             self.bkg_yields[b] * self.nuisance_model.process_rate_multiplier(b, psi)
             for b in self.backgrounds
@@ -339,6 +410,7 @@ class ProcessSampler:
         kappa_lambda: np.ndarray | float,
         psi: dict[str, float] | None = None,
     ) -> np.ndarray:
+        """Expected HH events mu * rate(psi) * sum_j c_j(kl) * sum_i w_ij (broadcasts over mu, kl)."""
         c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kappa_lambda)
         rate = self.nuisance_model.process_rate_multiplier(self.signal, psi)
         return (
@@ -385,12 +457,21 @@ class ProcessSampler:
         psi: NuisanceSample | None = None,
         return_is_weights: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample a batch of sets of small cardinality N in {1, 2} for Stage 1.
+        """Sample a batch of small sets (N = ``set_sizes[b]``, up to M) for Stage 1.
+
+        For each slot the process is drawn with probability proportional to its expected yield
+        at (theta_b, psi_b) and the event from that process (HH events reweighted to theta_b's kl).
+        With ``return_is_weights`` a fourth tensor (B,) of per-set importance weights is returned
+        (all ones unless ``event_scores`` were given).
+
+        Args:
+            theta: (B, 2) physical (mu, kl); set_sizes: (B,) ints in [1, M]; psi: nuisance sample.
 
         Returns:
             jet_feats: (B, N_pad, max_jets, F_jet) float32
             jet_mask:  (B, N_pad, max_jets) bool
             evt_feats: (B, N_pad, F_evt) float32
+            (padding slots, index >= set_size, are zero and must be masked via the set size).
         """
         batch_size = int(theta.shape[0])
         max_n = int(set_sizes.max())
@@ -528,7 +609,12 @@ class ProcessSampler:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample Stage 1 sets from a fixed 50/50 bkg/HH proposal q_0 and return exact IW weights.
 
-        Eliminates per-theta CDF resampling and supports signed event weights.
+        Each slot is signal with probability ``sig_proposal_frac`` (drawn from a fixed |weight|-envelope
+        over HH events) and otherwise background (drawn from the nominal background mixture); the
+        per-set weight is prod_slots p(slot | theta, psi) / q_0(slot), so that
+        E_q0[w * f] = E_p[f]. Eliminates per-theta CDF resampling and supports signed event weights.
+        Shape nuisances re-featurise the shifted jets and zero the weight of events that no longer
+        pass the 2b+2tau tag selection.
         Returns (jet_feats, jet_mask, evt_feats, iw_weights) with iw_weights shape (B,).
         """
         batch_size = int(theta.shape[0])
@@ -657,7 +743,7 @@ class ProcessSampler:
             jf_s, ef_s, pass_w = featurize_raw_jets(shifted_raw, out_jmask[v_r, v_c], self.feature_stats)
             out_jets[v_r, v_c] = jf_s
             out_evts[v_r, v_c] = ef_s
-            # Events migrating outside the mass window under JES/TES/JER have zero acceptance
+            # Events no longer passing the 2b+2tau tag selection after JES/TES/JER shifts have zero acceptance
             slot_ratios[v_r, v_c] = np.where(pass_w, slot_ratios[v_r, v_c], 0.0)
 
         iw_weights = np.prod(slot_ratios, axis=1).astype(np.float32)
@@ -679,7 +765,11 @@ class ProcessSampler:
         device: torch.device | None = None,
         batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
-        """Vectorized Stage 2/3 dataset aggregate sampling over embeddings (no per-dataset loop)."""
+        """Draw ``n_datasets`` pseudo-datasets and return their aggregates from cached embeddings.
+
+        Convenience wrapper around ``VectorizedAggregateSampler.sample_datasets`` (see there for the
+        returned dict). ``fixed_thetas`` (n, 2) overrides prior sampling.
+        """
         agg_sampler = VectorizedAggregateSampler(
             process_sampler=self,
             embeddings=embeddings,
@@ -707,7 +797,8 @@ class ProcessSampler:
         device: torch.device | None = None,
         batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
-        """Vectorized Stage 2/3 dataset sampling with continuous JES/TES shape & acceptance shifts."""
+        """Like ``sample_aggregated_datasets`` but using a JES/TES shape basis (see ``stages._build_shape_basis``)
+        so that embeddings and acceptance shift continuously with the sampled nuisances."""
         agg_sampler = VectorizedAggregateSampler(
             process_sampler=self,
             shape_basis=shape_basis,
@@ -726,7 +817,12 @@ class ProcessSampler:
 
 
 class VectorizedAggregateSampler:
-    """GPU/CPU-vectorized sampler for Stage 2 caching and on-the-fly Stage 3 batches."""
+    """GPU/CPU-vectorized sampler of dataset aggregates (theta, T_bar, N, N_hh).
+
+    Built from a ``ProcessSampler`` plus either cached per-event ``embeddings`` (per process, shape
+    (n_events, l)) or a ``shape_basis`` for shape nuisances (exactly one must be given). Used for
+    Stage 2 caching and for on-the-fly Stage 3 batches.
+    """
 
     def __init__(
         self,
@@ -790,7 +886,13 @@ class VectorizedAggregateSampler:
         mc_bootstrap: bool = False,
         fixed_thetas: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample a batch of (theta, T_bar, N, N_hh) directly on self.device."""
+        """Sample a batch of (theta, T_bar, N, N_hh) directly on ``self.device``.
+
+        theta ~ prior (or ``fixed_thetas``), psi ~ nuisance prior. Each MC event i is included
+        k_i ~ Poisson(w_i(theta, psi)) times (with ``mc_bootstrap`` the rates are first multiplied by
+        independent Poisson(1) draws to propagate MC statistics). T_bar is the mean embedding of
+        the drawn events, N the total count and N_hh the signal count. Shapes: (B, 2), (B, l), (B,), (B,).
+        """
         if fixed_thetas is not None:
             thetas_np = np.asarray(fixed_thetas, dtype=np.float32)
             batch_size = int(thetas_np.shape[0])
@@ -884,6 +986,11 @@ class VectorizedAggregateSampler:
         mc_bootstrap: bool = False,
         batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
+        """Draw ``n_datasets`` datasets in chunks of ``batch_size``.
+
+        Returns numpy arrays ``{"theta": (n, 2) float32, "T_bar": (n, l) float32, "N": (n,) int64,
+        "N_hh": (n,) int64}``.
+        """
         if fixed_thetas is not None:
             n_datasets = int(len(fixed_thetas))
         th_list, tb_list, n_list, nhh_list = [], [], [], []

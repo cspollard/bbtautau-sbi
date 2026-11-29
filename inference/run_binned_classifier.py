@@ -1,10 +1,32 @@
 """Compare PAIRS with a binned ln(1+s/b) analysis built on a nominal-point classifier.
 
-Both methods are evaluated on identical test datasets drawn from the test split:
-  * "prior"  sets: theta from the PAIRS Stage 2 test aggregates (same theta draws as metrics.json);
-                   used for NLL / ACAUC.
-  * "null"   sets: mu = 0 (kl ~ prior), used to calibrate the discovery statistic q0 empirically.
-  * "sm"     sets: mu = 1, kl = 1, used for calibrated Z0 and 95% upper limits on mu.
+Reads (from a finished ``run_pipeline.py`` run, ``--output-dir``): checkpoints/config.json
+(lumi, k-factor, prior, data paths, model size, nuisance config), checkpoints/stage3_best.pt
+and stage2_cache/agg_test.pt, plus the CSV/.npz data described in the config.
+
+Method: trains a ``NominalClassifier`` (HH at kl=1 vs background) on train_s1 (validated on
+val) at the nominal nuisance point, builds a ``BinnedClassifierNuisanceModel`` (templates from
+train_s3: ``--n-bins`` equal-width bins of ln(1+s/b) up to the 98th percentile of signal scores,
+merged from the top until every bin has >= ``--min-sb-per-bin`` expected S+B events; moment-matched
+Gamma-Poisson MC-stat terms unless ``--no-mc-stat``) and evaluates PAIRS and the binned fit on
+identical test-split datasets:
+  * "prior" sets: theta from the PAIRS ``agg_test`` draws (events re-sampled). Reports test NLL,
+                  RMAE and ACAUC (2D HPD, mu and kl marginals); PAIRS is also reported on the
+                  cached ``agg_test``.
+  * "null"  sets: mu = 0, kl ~ prior; the kl-marginalised p(mu|X) on the grid gives q0, which
+                  is used to calibrate Z0 empirically (``calibrate_discovery_significance``).
+  * "sm"    sets: mu = 1, kl = 1; calibrated Z0 and 95 percent upper limits mu_95
+                  (``compute_mu_upper_limits_and_q0``). Identical treatment for both methods.
+
+Writes ``<output-dir>/binned_classifier/comparison.json`` and
+``<output-dir>/binned_classifier/figs/pairs_vs_binned.png``.
+
+Caveat: test datasets are always drawn at the nominal nuisance point (no nuisance shifts of the
+data), so for ``norm``/``norm_shape`` runs this is not a test of nuisance robustness.
+
+Examples:
+  uv run python run_binned_classifier.py --output-dir outputs/default --device mps
+  uv run python run_binned_classifier.py --output-dir outputs/run1 --binned-nuisances config
 """
 
 from __future__ import annotations
@@ -41,25 +63,25 @@ from pairs_bbtautau.stages import _embed_split, load_checkpoint
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="PAIRS vs binned nominal-classifier ln(1+s/b) analysis")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs",
                    help="PAIRS run directory (needs checkpoints/config.json, stage3_best.pt, stage2_cache/agg_test.pt).")
-    p.add_argument("--n-bins", type=int, default=25)
-    p.add_argument("--min-sb-per-bin", type=float, default=0.5)
+    p.add_argument("--n-bins", type=int, default=25, help="Initial number of ln(1+s/b) bins (before merging sparse bins).")
+    p.add_argument("--min-sb-per-bin", type=float, default=0.5, help="Minimum expected signal+background events per bin after merging.")
     p.add_argument("--binned-nuisances", choices=["nominal", "config"], default="nominal",
                    help="'nominal': templates at the nominal nuisance point; 'config': marginalise the saved nuisance model.")
     p.add_argument("--n-nuis-samples", type=int, default=64, help="Nuisance draws when --binned-nuisances config.")
     p.add_argument("--no-mc-stat", action="store_true", help="Plain Poisson instead of Gamma-Poisson MC-stat likelihood.")
-    p.add_argument("--clf-epochs", type=int, default=30)
-    p.add_argument("--clf-batches", type=int, default=150)
-    p.add_argument("--clf-patience", type=int, default=10)
-    p.add_argument("--n-null-sets", type=int, default=1000)
-    p.add_argument("--n-sm-sets", type=int, default=1000)
-    p.add_argument("--n-mu-grid", type=int, default=61)
-    p.add_argument("--n-kl-grid", type=int, default=71)
-    p.add_argument("--eval-samples", type=int, default=1000)
-    p.add_argument("--seed", type=int, default=123)
-    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
+    p.add_argument("--clf-epochs", type=int, default=30, help="Nominal-classifier maximum epochs.")
+    p.add_argument("--clf-batches", type=int, default=150, help="Nominal-classifier batches per epoch.")
+    p.add_argument("--clf-patience", type=int, default=10, help="Nominal-classifier early-stopping patience (epochs).")
+    p.add_argument("--n-null-sets", type=int, default=1000, help="Number of null (mu=0) test datasets.")
+    p.add_argument("--n-sm-sets", type=int, default=1000, help="Number of SM (mu=1, kl=1) test datasets.")
+    p.add_argument("--n-mu-grid", type=int, default=61, help="Posterior grid points in mu_HH.")
+    p.add_argument("--n-kl-grid", type=int, default=71, help="Posterior grid points in kappa_lambda.")
+    p.add_argument("--eval-samples", type=int, default=1000, help="Posterior samples per dataset for NLL/ACAUC.")
+    p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
     return p.parse_args()
 
 

@@ -6,20 +6,20 @@ Simulation-based inference (SBI) over event ensembles in a relevant particle-phy
 
 ## Layout
 
-- [`rivet/`](rivet/README.md) — Monte Carlo generation chain (MadGraph5_aMC@NLO -> Pythia 8 -> Rivet `tautaujets` analysis) that writes the per-process CSV event files (and `.csv.meta` files with `n_gen=`) consumed by the inference code.
-- [`inference/`](inference/README.md) — PyTorch implementation of the PAIRS pipeline (`pairs_bbtautau/`), CLI scripts (`run_pipeline.py`, `run_benchmarks.py`, `scan_embed_dim.py`, `check_llr_embedding.py`) and tests. See [`inference/README.md`](inference/README.md) for setup (`uv sync`; `uv run ...`), usage, and architecture, and [`inference/TEST_SUMMARY.md`](inference/TEST_SUMMARY.md) for the test list and past-run configuration.
-- Design notes: [`inference/WeightedPAIRS.md`](inference/WeightedPAIRS.md) (MC-stat bootstrap and weighted Stage 1), [`Importance.md`](Importance.md) (importance sampling of rare signal events in Stage 1), [`MCPlan.md`](MCPlan.md) (MC sample sizes and generation plan), [`TODO.md`](TODO.md).
+- [`rivet/`](rivet/README.md) — Monte Carlo generation chain (MadGraph5_aMC@NLO -> Pythia 8 -> Rivet `tautaujets`) that writes the per-process CSV event files (and `.csv.meta` files with `n_gen=`) read by the inference code.
+- [`inference/`](inference/README.md) — PyTorch implementation of PAIRS (`pairs_bbtautau/`), CLI scripts and tests. Setup, the production command and a script overview are in its README; every script documents itself in its module docstring and `--help`.
+- Design notes: [`inference/WeightedPAIRS.md`](inference/WeightedPAIRS.md), [`Importance.md`](Importance.md), [`MCPlan.md`](MCPlan.md), [`TODO.md`](TODO.md).
 
 ## Quick start
 
 ```bash
 cd inference
 uv sync
-uv run pytest -v
-uv run python run_pipeline.py --stage all   # needs HH.csv, top.csv, DYbb.csv, ZH.csv, higgs.csv (+ .meta) in inference/
+uv run pytest -q
+uv run python run_pipeline.py --help
 ```
 
-The CSV files and `loop_sm_hh` / MadGraph outputs are not tracked in git (`*.csv` is git-ignored under `inference/`); generate them with the chain in `rivet/` and copy or symlink them into `inference/`.
+The CSV files and `loop_sm_hh` / MadGraph outputs are not tracked in git; generate the CSVs with the chain in `rivet/` and copy or symlink them into `inference/`.
 
 ## TODO
 

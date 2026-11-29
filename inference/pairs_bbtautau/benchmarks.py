@@ -1,15 +1,27 @@
-"""Reference and oracle posterior baselines for PAIRS optimality verification.
+"""Reference posteriors and classifier-based baselines to compare PAIRS against.
 
-Provides centralized implementations of:
-1. Shared 2D grid posterior normalization & EvaluationResults computation (reusing metrics.py)
-2. Rate-only analytical Poisson posterior p(theta | N)
-3. Binned 2D Poisson likelihood posterior over (m_bbtt, m_bb)
-4. Stat-only unbinned N=1 Neural Ratio Estimation (NRE) oracle p(theta | X_N)
+Everything here is "library" code used by ``run_benchmarks.py``, ``run_binned_classifier.py``,
+``check_llr_embedding.py`` and (for the importance sampler) Stage 1 in ``stages.py``.
 
-Likelihood / classifier models defined here: BinnedLikelihoodModel (m_bbtt, m_bb histogram),
-SingleEventNREOracle, NominalClassifier (+ NominalClassifierImportanceSampler) and
-BinnedClassifierNuisanceModel (binned ln(1+s/b) classifier-score likelihood with nuisance
-marginalization over templates and moment-matched Gamma-Poisson MC-stat treatment).
+Grid-posterior baselines (all use ``evaluate_grid_posteriors`` to turn a log-likelihood on an
+(n_mu, n_kl) grid into normalised posteriors and ``EvaluationResults``; all expect test datasets
+from ``sample_full_test_sets``):
+  * ``evaluate_rate_only_baseline``: exact Poisson posterior p(theta | N), no kinematics;
+  * ``BinnedLikelihoodModel``: Poisson likelihood in (m_bbtt, m_bb) bins from MC templates;
+  * ``SingleEventNREOracle`` + ``train_nre_oracle`` + ``evaluate_nre_oracle_sets``: N=1 neural
+    ratio estimator, summed over events (valid in the stat-only setting where events are
+    conditionally independent given theta).
+
+Classifier-based tools:
+  * ``NominalClassifier`` / ``train_nominal_classifier``: 50/50 HH(kl=1)-vs-background classifier
+    whose logit estimates ln(p_s/p_b) at nominal nuisances;
+  * ``NominalClassifierImportanceSampler``: wraps it as a Stage 1 per-event importance scorer;
+  * ``BinnedClassifierNuisanceModel``: binned Poisson likelihood in ln(1+s/b) of the classifier
+    score, with nuisance-marginalised templates and a moment-matched Gamma-Poisson MC-stat term
+    (not an exact Barlow-Beeston treatment).
+
+Grids: ``mu_grid`` and ``kl_grid`` are uniform over the prior, posteriors have shape
+(n_sets, n_mu, n_kl) and are normalised with trapezoid weights.
 """
 
 from __future__ import annotations
@@ -100,7 +112,17 @@ def evaluate_grid_posteriors(
     num_acauc_levels: int = 100,
     rng: np.random.Generator | None = None,
 ) -> tuple[EvaluationResults, np.ndarray]:
-    """Normalize 2D grid log-likelihoods to exact posteriors and compute EvaluationResults."""
+    """Normalise grid log-likelihoods into posteriors (flat prior) and score them against ``theta_true``.
+
+    Args:
+        log_lik_grid: (n_sets, n_mu, n_kl) log p(X | theta) up to a constant.
+        theta_true: (n_sets, 2) true (mu, kl) used for NLL / RMAE / coverage.
+        n_events: (n_sets,) event counts (stored in the results).
+        mu_grid, kl_grid: uniform grids matching the last two axes of ``log_lik_grid``.
+        num_samples: posterior samples per set for point estimates and coverage.
+
+    Returns ``(EvaluationResults, log_post_grid)`` with ``log_post_grid`` of shape (n_sets, n_mu, n_kl).
+    """
     if rng is None:
         rng = np.random.default_rng(0)
 
@@ -200,7 +222,11 @@ def evaluate_rate_only_baseline(
     num_acauc_levels: int = 100,
     rng: np.random.Generator | None = None,
 ) -> tuple[EvaluationResults, np.ndarray, np.ndarray, np.ndarray]:
-    """Exact analytical Poisson-rate-only posterior p(theta | N)."""
+    """Exact Poisson-rate-only posterior p(theta | N) with expected yield Lambda(theta) = B + mu * S(kl).
+
+    Uses the sampler's nominal yields (no nuisances). Returns
+    ``(EvaluationResults, log_post_grid, mu_grid, kl_grid)``.
+    """
     mu_grid, kl_grid, theta_mesh = make_theta_grid(prior, n_mu=n_mu, n_kl=n_kl)
     y_bkg = sampler.total_bkg_yield(None)
     y_hh = sampler.hh_expected_yield(theta_mesh[..., 0], theta_mesh[..., 1], None)
@@ -249,7 +275,12 @@ def sample_full_test_sets(
     rng: np.random.Generator,
     fixed_theta: np.ndarray | None = None,
 ) -> SampledEventDatasetBatch:
-    """Sample full Poisson-count datasets retaining exact event indices and (m_bbtt, m_bb)."""
+    """Sample ``n_sets`` full-luminosity datasets (Poisson counts per process) from ``sampler``'s split.
+
+    theta ~ prior unless ``fixed_theta`` (n, 2) is given (then ``n_sets`` is taken from it). Keeps the
+    drawn event indices per process so that different methods (PAIRS embeddings, binned fits,
+    NRE oracle) can be evaluated on exactly the same events.
+    """
     if fixed_theta is not None:
         thetas = np.asarray(fixed_theta, dtype=np.float32)
         n_sets = len(thetas)
@@ -310,7 +341,12 @@ def sample_full_test_sets(
 
 
 class BinnedLikelihoodModel:
-    """2D binned Poisson likelihood over (m_bbtt, m_bb) built from MC templates."""
+    """2D binned Poisson likelihood over (m_bbtt, m_bb) built from MC templates.
+
+    Templates come from ``sampler``'s split at nominal nuisances (default edges in GeV:
+    m_bbtt [200, 275, 350, 450, 600, 850, inf), m_bb from ``m_bb_edges``). The HH template is
+    reweighted to any kl with the exact quadratic.
+    """
 
     def __init__(
         self,
@@ -376,6 +412,10 @@ class BinnedLikelihoodModel:
         num_acauc_levels: int = 100,
         rng: np.random.Generator | None = None,
     ) -> tuple[EvaluationResults, np.ndarray, np.ndarray, np.ndarray]:
+        """Histogram each dataset in (m_bbtt, m_bb) and score the Poisson posterior on a prior grid.
+
+        Returns ``(EvaluationResults, log_post_grid, mu_grid, kl_grid)``.
+        """
         mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=n_mu, n_kl=n_kl)
         lam_flat = self.expected_hists_grid(mu_grid, kl_grid)  # (n_mu, n_kl, n_bins)
         log_lam = np.log(lam_flat)
@@ -446,9 +486,11 @@ class SingleEventNREOracle(nn.Module):
         jet_mask: torch.Tensor,
         evt_feats: torch.Tensor,
     ) -> torch.Tensor:
+        """Per-event embedding t(x), shape (B, embed_dim)."""
         return self.embedder(jet_feats, jet_mask, evt_feats)
 
     def forward_from_embeddings(self, emb: torch.Tensor, theta_phys: torch.Tensor) -> torch.Tensor:
+        """Logit of the ratio classifier for embeddings ``emb`` (B, d) and physical theta (B, 2); shape (B,)."""
         th_std = (theta_phys - self.theta_mean) / self.theta_std
         th_emb = self.theta_net(th_std)
         return self.head(torch.cat([emb, th_emb], dim=-1)).squeeze(-1)
@@ -648,6 +690,7 @@ class NominalClassifier(nn.Module):
         device: torch.device,
         batch_size: int = 2048,
     ) -> np.ndarray:
+        """Logits ln(p_s/p_b) for numpy event arrays (no grad, batched); returns shape (n,) float32."""
         self.eval()
         n = jet_feats.shape[0]
         if n == 0:
@@ -676,7 +719,12 @@ def train_nominal_classifier(
     patience: int = 15,
     max_seconds: float | None = None,
 ) -> NominalClassifier:
-    """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances."""
+    """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances.
+
+    Each batch is half signal, half background (background split by nominal yields), so the logit
+    estimates ln(p_s/p_b). AdamW + cosine LR, early stopping on ``val_split`` BCE after ``patience``
+    epochs without improvement, optional wall-clock cap ``max_seconds``. Returns the best-validation model.
+    """
     train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
     val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor)
 
@@ -772,6 +820,7 @@ class NominalClassifierImportanceSampler:
         max_seconds: float | None = 180.0,
         seed: int = 123,
     ) -> "NominalClassifierImportanceSampler":
+        """Train a ``NominalClassifier`` (wall-clock capped at ``max_seconds``) and wrap it."""
         clf = train_nominal_classifier(
             train_split=train_split,
             val_split=val_split,
@@ -788,6 +837,7 @@ class NominalClassifierImportanceSampler:
         return cls(clf, device)
 
     def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        """Per-process, per-event signal-likeness s(x) = sigmoid(logit) in (0, 1) for every pool in ``split``."""
         scores: dict[str, np.ndarray] = {}
         for pname, pool in split.processes.items():
             logits = self.classifier.score_arrays(
@@ -799,7 +849,15 @@ class NominalClassifierImportanceSampler:
 
 
 class BinnedClassifierNuisanceModel:
-    """1D binned Poisson likelihood over ln(1 + s/b) with nuisance marginalization."""
+    """1D binned Poisson likelihood over ln(1 + s/b) of a ``NominalClassifier`` score, with nuisance marginalisation.
+
+    Bins: ``n_bins`` equal-width bins in the transformed score between 0 and the 98th percentile of
+    signal scores (open-ended first/last bins), then merged from the highest score downward until
+    each bin holds at least ``min_sb_per_bin`` expected signal+background events. Templates (HH at
+    kl = 1, 0, 2, plus background, and their sum-of-squared-weights) are built from ``n_nuis_samples``
+    nuisance draws from ``nuisance_model`` (shape nuisances re-score the shifted events), and
+    ``log_likelihood_grid`` marginalises over them.
+    """
 
     def __init__(
         self,
@@ -953,7 +1011,15 @@ class BinnedClassifierNuisanceModel:
         kl_grid: np.ndarray,
         include_mc_stat: bool = True,
     ) -> np.ndarray:
-        """Compute nuisance-marginalized binned Poisson (or Gamma-Poisson MC-stat) log-likelihood."""
+        """Nuisance-marginalised binned log-likelihood on the (mu, kl) grid.
+
+        Args:
+            observed_counts: (n_sets, n_bins) histograms of transformed scores.
+            include_mc_stat: if True use the moment-matched Gamma-Poisson MC-stat likelihood,
+                else plain Poisson.
+
+        Returns an array of shape (n_sets, n_mu, n_kl).
+        """
         obs = np.asarray(observed_counts, dtype=np.float64)  # (N_sets, B)
         c_nom, c_kl0, c_kl2 = hh_reweight_coefficients(kl_grid)  # (n_kl,)
         c_mat = np.stack([c_nom, c_kl0, c_kl2], axis=-1)  # (n_kl, 3)

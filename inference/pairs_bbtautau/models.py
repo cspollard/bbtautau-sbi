@@ -1,4 +1,22 @@
-"""PAIRS neural architectures: masked Set Transformer embedder and RQS normalizing flow."""
+"""PAIRS neural architectures.
+
+* ``PerEventEmbedder`` t_omega: jets -> Linear+SiLU -> ``jet_num_layers`` masked self-attention
+  blocks (``SetTransformerJetBlock``: residual MHA + FFN, no normalisation layers) -> masked mean
+  over jets -> concat with event invariants -> Linear+SiLU -> ``event_num_blocks``
+  ``ResidualMLPBlock`` -> SiLU -> unconstrained ``Linear`` to R^l (no output activation, as required
+  by Assumption A3 of Theorem 1 in arXiv:2605.07972).
+* ``ConditionalSplineFlow2D`` q_phi(theta | context): a small context MLP followed by alternating
+  ``RationalQuadraticCoupling2D`` layers (mu then kl, ...) over a standard Gaussian base on
+  ``[-flow_tail_bound, flow_tail_bound]`` with linear tails, or over Uniform(-1, 1)^2 with
+  ``tail_bound = 1`` and free boundary derivatives (``uniform_base=True``).
+* ``PairsModel``: embedder + masked mean-pool aggregator T_omega(X_N) + flow head. Context for the
+  head is ``[standardised T_bar, N_enc]`` with ``N_enc = N / M`` in Stage 1 (``configure_stage1``)
+  and standardised log(N + 1) in Stage 3 (``configure_stage3``). Targets theta = (mu, kl) are
+  standardised by the prior moments (optionally a logit transform of mu); ``log_prob_*`` /
+  ``nll_*`` include all Jacobians so they are exact densities in physical units.
+
+Shapes: B sets, J jets per event, N events per set, l = ``cfg.embed_dim``.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +30,7 @@ from .config import ModelConfig
 
 
 class ResidualMLPBlock(nn.Module):
-    """Residual MLP block (SiLU)."""
+    """Residual MLP block x + MLP(x) with SiLU activations (no normalisation), width ``dim``."""
 
     def __init__(self, dim: int) -> None:
         super().__init__()
@@ -69,11 +87,12 @@ class SetTransformerJetBlock(nn.Module):
 
 
 class PerEventEmbedder(nn.Module):
-    """Permutation-invariant per-event embedder t_omega: X -> R^l.
+    """Permutation-invariant (over jets) per-event embedder t_omega: X -> R^l.
 
-    Encodes variable-length jet sets via masked Set Transformer layers + masked mean
-    pooling, combines with event-level physics invariants, and terminates in an
-    unconstrained linear projection to R^l (Assumption A3 of PAIRS Theorem 1).
+    Encodes the padded jet list via masked Set Transformer layers + masked mean pooling,
+    concatenates the event-level invariants, applies residual MLP blocks and terminates in an
+    unconstrained linear projection to R^l (Assumption A3 of PAIRS Theorem 1). Input feature
+    layout is given by ``data.JET_FEATURE_NAMES`` / ``data.EVENT_FEATURE_NAMES``.
     """
 
     def __init__(
@@ -246,7 +265,13 @@ def _rational_quadratic_spline(
 
 
 class RationalQuadraticCoupling2D(nn.Module):
-    """2D coupling layer transforming one coordinate via RQS conditioned on the other + context."""
+    """2D coupling layer: transforms coordinate ``transform_dim`` with a rational-quadratic spline.
+
+    Spline parameters come from a small residual MLP of (the other coordinate, context). The
+    output layer is initialised near zero so the layer starts close to the identity. With
+    ``free_boundary_derivatives`` the spline has learned boundary slopes (3K+1 outputs instead of
+    3K-1), needed for the Uniform(-1, 1)^2 base.
+    """
 
     def __init__(
         self,
@@ -322,7 +347,11 @@ class RationalQuadraticCoupling2D(nn.Module):
 
 
 class ConditionalSplineFlow2D(nn.Module):
-    """2D conditional normalizing flow with Gaussian or Uniform(-1, 1)^2 base distribution."""
+    """2D conditional normalizing flow with Gaussian or Uniform(-1, 1)^2 base distribution.
+
+    Works in standardised theta space; ``cond`` (B, cond_in_dim) is first mapped by a context MLP.
+    ``log_prob`` returns -1e6 for points that map outside the support of the uniform base.
+    """
 
     def __init__(self, cond_in_dim: int, cfg: ModelConfig, uniform_base: bool = False) -> None:
         super().__init__()
@@ -448,6 +477,7 @@ class PairsModel(nn.Module):
         self.log_theta_std_sum.copy_(torch.log(self.theta_std).sum())
 
     def configure_stage1(self, n_max: float = 2.0) -> None:
+        """Stage 1 conditioning: N_enc = N / n_max, identity T_bar / log N standardisation."""
         self.n_encoding_mode = "linear"
         self.stage1_n_max = float(n_max)
         self.tbar_mean.zero_()
@@ -462,6 +492,7 @@ class PairsModel(nn.Module):
         logn_mean: torch.Tensor,
         logn_std: torch.Tensor,
     ) -> None:
+        """Stage 3 conditioning: standardise T_bar (per-dim) and log(N + 1) with the given train statistics."""
         self.n_encoding_mode = "standardized_log"
         self.tbar_mean.copy_(tbar_mean.to(self.tbar_mean.device))
         self.tbar_std.copy_(tbar_std.clamp(min=1e-6).to(self.tbar_std.device))
@@ -478,6 +509,7 @@ class PairsModel(nn.Module):
         raise ValueError(f"Unknown n_encoding_mode: {self.n_encoding_mode}")
 
     def build_context(self, t_bar: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """Flow-head conditioning vector [standardised T_bar, N_enc], shape (B, l + 1)."""
         t_norm = (t_bar - self.tbar_mean) / self.tbar_std
         n_enc = self.encode_n(counts)
         return torch.cat([t_norm, n_enc], dim=-1)
@@ -491,8 +523,12 @@ class PairsModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute masked mean-pool embedding T_omega(X_N) and event count N.
 
-        Only evaluates the embedder on valid events (evt_mask=True) to avoid wasted
-        compute and padded-slot artifacts. Returns (T_bar, N).
+        Args:
+            jet_feats: (B, N_max, J, F_jet); jet_mask: (B, N_max, J); evt_feats: (B, N_max, F_evt);
+            evt_mask: (B, N_max) bool, True for real (non-padding) events.
+
+        Only evaluates the embedder on valid events to avoid wasted compute and padded-slot
+        artifacts. Returns ``(T_bar (B, l), N (B,))``; T_bar is zero for N = 0.
         """
         batch_size, max_n = evt_mask.shape
         counts = evt_mask.sum(dim=1)
@@ -518,6 +554,7 @@ class PairsModel(nn.Module):
         return t_bar, counts
 
     def standardize_theta(self, theta_phys: torch.Tensor) -> torch.Tensor:
+        """Physical (mu, kl) -> flow coordinates (optionally logit(mu) first), shape (..., 2)."""
         if bool(self.logit_mu_enabled.item()):
             w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
             u = ((theta_phys[..., 0] - self.mu_bounds[0]) / w).clamp(1e-4, 1.0 - 1e-4)
@@ -528,6 +565,7 @@ class PairsModel(nn.Module):
         return (theta_phys - self.theta_mean) / self.theta_std
 
     def unstandardize_theta(self, theta_std: torch.Tensor) -> torch.Tensor:
+        """Inverse of ``standardize_theta``."""
         if bool(self.logit_mu_enabled.item()):
             w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
             y0 = theta_std[..., 0] * self.theta_std[0] + self.theta_mean[0]
@@ -566,6 +604,7 @@ class PairsModel(nn.Module):
         t_bar: torch.Tensor,
         counts: torch.Tensor,
     ) -> torch.Tensor:
+        """Per-set negative log-density in physical units, shape (B,)."""
         return -self.log_prob_from_aggregates(theta_phys, t_bar, counts)
 
     def nll_from_sets(
@@ -576,6 +615,7 @@ class PairsModel(nn.Module):
         evt_feats: torch.Tensor,
         evt_mask: torch.Tensor,
     ) -> torch.Tensor:
+        """Embed + mean-pool raw sets (see ``aggregate_sets`` for shapes) and return the per-set NLL (B,)."""
         t_bar, counts = self.aggregate_sets(jet_feats, jet_mask, evt_feats, evt_mask)
         return self.nll_from_aggregates(theta_phys, t_bar, counts)
 

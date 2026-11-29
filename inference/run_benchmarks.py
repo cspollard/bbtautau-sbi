@@ -1,4 +1,27 @@
-"""Run reference/oracle posterior benchmarks against PAIRS on identical test datasets."""
+"""Compare PAIRS with reference/oracle posteriors on identical test datasets.
+
+Methods (all evaluated on the same ``--n-test-sets`` full datasets drawn from the test split
+with theta ~ prior; grid posteriors on an ``--n-mu-grid`` x ``--n-kl-grid`` (mu, kl) grid):
+  rate_only   exact Poisson-count posterior p(theta | N), i.e. no kinematic information;
+  binned_2d   Poisson likelihood in (m_bbtautau, m_bb) bins (``BinnedLikelihoodModel``);
+  nre_oracle  (only with ``--with-nre-oracle``) N=1 NRE unbinned likelihood-ratio oracle,
+              trained on train_s1 (mu training range = prior mu_max);
+  pairs       trained PAIRS Stage 3 model, if ``<output-dir>/checkpoints/stage3_best.pt`` exists
+              (skipped with ``--smoke``).
+
+Reads: ``<output-dir>/checkpoints/config.json`` when present -- then lumi, k-factor, embed-dim,
+data paths etc. come from it and ``--lumi/--k-factor/--data-dir/--cache-dir`` are IGNORED; if it
+is missing a warning is printed and the CLI/default values are used.
+
+Writes: ``<output-dir>/benchmarks.json`` (test NLL, RMAE mu/kl, 2D ACAUC per method) and
+``<output-dir>/figs/benchmark_comparison.png``. ``--smoke`` (24 sets, 21x25 grid, tiny NRE) writes
+``benchmarks_smoke.json`` / ``benchmark_comparison_smoke.png`` instead.
+
+Examples:
+  uv run python run_benchmarks.py --output-dir outputs/run1
+  uv run python run_benchmarks.py --output-dir outputs/run1 --with-nre-oracle
+  uv run python run_benchmarks.py --smoke
+"""
 
 from __future__ import annotations
 
@@ -34,21 +57,21 @@ from pairs_bbtautau.stages import _embed_split, load_checkpoint, run_stage2, tra
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark PAIRS against Rate-only, Binned, and NRE Oracle posteriors")
-    p.add_argument("--data-dir", type=Path, default=DEFAULT_INFERENCE_DIR)
-    p.add_argument("--cache-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "cache")
-    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs")
-    p.add_argument("--lumi", type=float, default=100_000.0)
-    p.add_argument("--k-factor", type=float, default=1.0)
-    p.add_argument("--n-test-sets", type=int, default=500)
-    p.add_argument("--n-mu-grid", type=int, default=61)
-    p.add_argument("--n-kl-grid", type=int, default=71)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data-dir", type=Path, default=DEFAULT_INFERENCE_DIR, help="Directory with <process>.csv files (ignored if a saved config.json exists).")
+    p.add_argument("--cache-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "cache", help="Selected-event .npz cache directory (ignored if a saved config.json exists).")
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs", help="PAIRS run directory (reads checkpoints/, writes benchmarks.json and figs/).")
+    p.add_argument("--lumi", type=float, default=100_000.0, help="Luminosity in pb^-1 (ignored if a saved config.json exists).")
+    p.add_argument("--k-factor", type=float, default=1.0, help="HH K-factor (ignored if a saved config.json exists).")
+    p.add_argument("--n-test-sets", type=int, default=500, help="Number of test datasets.")
+    p.add_argument("--n-mu-grid", type=int, default=61, help="Posterior grid points in mu_HH.")
+    p.add_argument("--n-kl-grid", type=int, default=71, help="Posterior grid points in kappa_lambda.")
     p.add_argument("--with-nre-oracle", action="store_true", help="Also train & evaluate N=1 NRE unbinned oracle.")
-    p.add_argument("--nre-epochs", type=int, default=15)
-    p.add_argument("--nre-batches", type=int, default=120)
-    p.add_argument("--seed", type=int, default=123)
-    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
-    p.add_argument("--smoke", action="store_true", help="Fast lightweight smoke test.")
+    p.add_argument("--nre-epochs", type=int, default=15, help="NRE oracle training epochs.")
+    p.add_argument("--nre-batches", type=int, default=120, help="NRE oracle batches per epoch.")
+    p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
+    p.add_argument("--smoke", action="store_true", help="Tiny fast run (24 sets, small grid, tiny NRE oracle; PAIRS row skipped).")
     return p.parse_args()
 
 

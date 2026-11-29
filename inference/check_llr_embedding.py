@@ -1,4 +1,24 @@
-"""Compare raw-event oracle log(p_s / p_b) against classifiers trained on frozen PAIRS embeddings."""
+"""Cheap Stage 1 sufficiency check: does the frozen embedding t_omega(x) retain the 1-event LLR?
+
+Trains three classifiers (HH at kl=1 vs the nominal background mixture, balanced classes) and
+compares them on a held-out test sample (5000 events per class from the test split):
+  1. a raw-event oracle (a ``PerEventEmbedder`` with a 1-d output -> logit = ln(p_s/p_b));
+  2. a linear probe on the frozen Stage 1 embedding t_omega(x);
+  3. a small MLP probe on the frozen embedding.
+If t_omega is sufficient for the signal/background question, probes 2-3 should match the oracle
+(past good run: AUC within ~0.01-0.02 of the oracle, Pearson r >~ 0.94). Takes ~20 s on MPS.
+
+Reads: ``--checkpoint`` (a Stage 1 checkpoint; embed_dim and k_factor are taken from the
+``config.json`` next to it -- ``--embed-dim`` is only a fallback when none exists, in which case
+k_factor defaults to 3.0 with a warning) and the CSV inputs named by that config.
+
+Writes ``<output-dir>/figs/llr_oracle_vs_embedding.png`` and prints the AUCs (raw / linear / MLP)
+and the Pearson correlations of the probes with the oracle as JSON on stdout.
+
+Example:
+  uv run python check_llr_embedding.py --device mps \\
+    --checkpoint outputs/run1/checkpoints/stage1_best.pt --output-dir outputs/run1
+"""
 
 from __future__ import annotations
 
@@ -87,13 +107,13 @@ def _sample_balanced_emb(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Compare raw oracle ln(p_s/p_b) vs PAIRS-embedding classifier")
-    p.add_argument("--checkpoint", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs/checkpoints/stage1_best.pt")
-    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--checkpoint", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs/checkpoints/stage1_best.pt", help="Stage 1 checkpoint to probe (config.json is read from its directory).")
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs", help="Run directory; the figure is written to <output-dir>/figs/.")
     p.add_argument("--embed-dim", type=int, default=None, help="Only used when no config.json sits next to the checkpoint.")
-    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
-    p.add_argument("--epochs", type=int, default=15)
-    p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
+    p.add_argument("--epochs", type=int, default=15, help="Training epochs for the raw-event oracle (60 batches each).")
+    p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
     args = p.parse_args()
 
     seed_everything(args.seed)

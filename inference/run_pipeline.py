@@ -1,4 +1,62 @@
-"""CLI entrypoint for joint (mu_HH, kappa_lambda) PAIRS inference on bb-tautau."""
+"""Train and evaluate the PAIRS posterior estimator for (mu_HH, kappa_lambda) on bb-tautau events.
+
+Pipeline (``--stage`` picks exactly one step, or ``all`` = stage1 -> stage2 -> stage3 -> eval):
+
+  prepare  Parse CSVs, apply selection, build the .npz cache and the 4-way disjoint split
+           (train_s1/train_s3/val/test), print yields, write figs/yields_vs_kl; then exit.
+  stage1   Train the per-event embedder + flow head on tiny sets N in {1, M}.
+           Writes checkpoints/stage1_best.pt.
+  stage2   Embed every MC event once with the frozen embedder and cache Poisson-drawn
+           dataset aggregates (T_bar, N, theta). Needs stage1_best.pt; writes stage2_cache/.
+  stage3   Fine-tune the flow head on the aggregates. Needs stage1_best.pt and the cached
+           stage2_cache/agg_{train,val}.pt (so stage2 must have run). Trains on the cached
+           agg_train.pt sets only; on-the-fly sampling from train_s3 needs ``--stage all``.
+  eval     Metrics + plots. Needs checkpoints/stage3_best.pt and stage2_cache/agg_test.pt.
+           There is no combined "stage2+stage3+eval" option: run them in turn.
+
+Inputs: ``HH.csv top.csv DYbb.csv ZH.csv higgs.csv`` (+ ``<name>.csv.meta`` holding ``n_gen=``)
+in ``--data-dir`` (default: ``inference/``), produced by ``rivet/``. Selected events are cached
+in ``--cache-dir`` as ``bbtautau_2b2tau_maxjets<J>_lumi<L>.npz``; this cache is NOT invalidated when
+a CSV changes, so delete it after regenerating inputs.
+
+Outputs (under ``--output-dir``, default ``inference/outputs``):
+  checkpoints/stage{1,3}_best.pt + checkpoints/config.json (read by the other scripts, so
+  lumi / k-factor / embed-dim / nuisances need not be repeated), stage2_cache/
+  (event_embeddings.pt, agg_{train,val,test,benchmarks}.pt), metrics.json
+  (test NLL, MAE/RMAE, ACAUC), and figs/ (yields_vs_kl, stage{1,3}_loss, predicted_vs_true,
+  calibration_acauc, posterior_sm, posterior_contours_grid).
+
+Key modelling options:
+  * Stage 1 sampling: ``--stage1-iw`` (default) uses an importance-weighted loss with a fixed
+    50/50 bkg/HH proposal at the target prior (see WeightedPAIRS.md); ``--no-stage1-iw
+    --stage1-mu-max 150`` instead draws mu_HH from a widened range so small sets contain signal.
+    ``--stage1-clf-is`` adds a NominalClassifier-based defensive per-event importance sampler
+    (see Importance.md). ``--stage1-m-max/--stage1-n2-frac`` set the second set size M and the
+    fraction of sets using N=M.
+  * Stage 3: Gaussian base by default; ``--stage3-uniform-base`` uses Uniform(-1,1)^2 (exact
+    bounded support), ``--stage3-logit-mu`` a logit transform of mu_HH.
+  * Nuisances: ``--nuisances {stat_only,norm,norm_shape}``. ``norm`` adds log-normal rate
+    multipliers (top/DYbb/ZH sigma=``--bkg-norm-sigma``, higgs min(0.2, that), HH ``--hh-norm-sigma``);
+    ``norm_shape`` adds JES/TES/JER shape nuisances.
+  * ``--embed-dim`` is the embedding size l (code default 16; the production run uses 256).
+
+Sanity checks after a run: figs/stage1_loss.png (val NLL clearly below the prior baseline, no
+premature overfitting; run check_llr_embedding.py), figs/stage3_loss.png (val NLL below 5.011, the
+uniform-prior NLL for the default prior, small train-val gap), metrics.json / figs/calibration_acauc.png
+(ACAUC below ~0.03), figs/predicted_vs_true.png (bias, pulls), figs/posterior_*.png, and
+run_benchmarks.py for the NLL gain over the rate-only baseline.
+
+Examples:
+  uv run python run_pipeline.py --stage all --device mps
+  uv run python run_pipeline.py --stage stage3 --stage3-epochs 120 --output-dir outputs/run1
+  # settled production command (about 25 min of Stage 1 on Apple MPS):
+  uv run python run_pipeline.py --stage all \\
+    --nuisances norm --k-factor 3.0 --embed-dim 256 \\
+    --no-stage1-iw --stage1-mu-max 150 --stage1-clf-is \\
+    --stage1-n2-frac 0.95 --stage1-epochs 60 --stage1-batches 200 --stage1-patience 25 \\
+    --stage2-mc-bootstrap --device mps \\
+    --output-dir outputs/norm_k3_l256_mu150_clf_is_n2_95
+"""
 
 from __future__ import annotations
 
@@ -39,41 +97,41 @@ from pairs_bbtautau.stages import load_checkpoint, run_stage2, train_stage1, tra
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="PAIRS joint (mu_HH, kappa_lambda) inference for bb tautau")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
         "--stage",
         choices=["all", "prepare", "stage1", "stage2", "stage3", "eval"],
         default="all",
         help="Pipeline stage(s) to execute.",
     )
-    p.add_argument("--data-dir", type=Path, default=DEFAULT_INFERENCE_DIR)
-    p.add_argument("--cache-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "cache")
-    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs")
-    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
-    p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--data-dir", type=Path, default=DEFAULT_INFERENCE_DIR, help="Directory with <process>.csv and .csv.meta files.")
+    p.add_argument("--cache-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "cache", help="Directory for the selected-event .npz cache.")
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs", help="Run directory for checkpoints, stage2_cache, metrics.json and figs.")
+    p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
+    p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
 
     # Physics & Prior bounds
     p.add_argument("--lumi", type=float, default=100_000.0, help="Integrated luminosity in pb^-1.")
     p.add_argument("--k-factor", type=float, default=1.0, help="NNLO/LO K-factor multiplier on HH signal.")
-    p.add_argument("--max-jets", type=int, default=12)
-    p.add_argument("--mu-min", type=float, default=0.0)
-    p.add_argument("--mu-max", type=float, default=10.0)
-    p.add_argument("--kl-min", type=float, default=-5.0)
-    p.add_argument("--kl-max", type=float, default=10.0)
+    p.add_argument("--max-jets", type=int, default=12, help="Jets kept per event (pad/truncate).")
+    p.add_argument("--mu-min", type=float, default=0.0, help="Prior lower bound on mu_HH.")
+    p.add_argument("--mu-max", type=float, default=10.0, help="Prior upper bound on mu_HH.")
+    p.add_argument("--kl-min", type=float, default=-5.0, help="Prior lower bound on kappa_lambda.")
+    p.add_argument("--kl-max", type=float, default=10.0, help="Prior upper bound on kappa_lambda.")
 
     # Model architecture
-    p.add_argument("--embed-dim", type=int, default=16)
-    p.add_argument("--flow-transforms", type=int, default=4)
-    p.add_argument("--flow-hidden-dim", type=int, default=64)
-    p.add_argument("--flow-bins", type=int, default=10)
+    p.add_argument("--embed-dim", type=int, default=16, help="Per-event embedding dimension l.")
+    p.add_argument("--flow-transforms", type=int, default=4, help="Number of coupling layers in the flow head.")
+    p.add_argument("--flow-hidden-dim", type=int, default=64, help="Hidden width of flow conditioner and context network.")
+    p.add_argument("--flow-bins", type=int, default=10, help="Rational-quadratic spline bins per coupling layer.")
 
     # Stage 1 hyperparameters
-    p.add_argument("--stage1-epochs", type=int, default=30)
-    p.add_argument("--stage1-batches", type=int, default=150)
-    p.add_argument("--stage1-batch-size", type=int, default=512)
-    p.add_argument("--stage1-val-sets", type=int, default=8192)
-    p.add_argument("--stage1-lr", type=float, default=5e-4)
-    p.add_argument("--stage1-patience", type=int, default=10)
+    p.add_argument("--stage1-epochs", type=int, default=30, help="Stage 1 maximum epochs.")
+    p.add_argument("--stage1-batches", type=int, default=150, help="Stage 1 batches per epoch.")
+    p.add_argument("--stage1-batch-size", type=int, default=512, help="Stage 1 sets per batch.")
+    p.add_argument("--stage1-val-sets", type=int, default=8192, help="Number of fixed Stage 1 validation sets.")
+    p.add_argument("--stage1-lr", type=float, default=5e-4, help="Stage 1 peak learning rate (AdamW, warmup + cosine).")
+    p.add_argument("--stage1-patience", type=int, default=10, help="Stage 1 early-stopping patience (epochs).")
     p.add_argument(
         "--stage1-mu-max",
         type=float,
@@ -106,9 +164,9 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Stage 2 caching
-    p.add_argument("--stage2-train-sets", type=int, default=20_000)
-    p.add_argument("--stage2-val-sets", type=int, default=4_000)
-    p.add_argument("--stage2-test-sets", type=int, default=2_000)
+    p.add_argument("--stage2-train-sets", type=int, default=20_000, help="Cached Stage 2 training datasets.")
+    p.add_argument("--stage2-val-sets", type=int, default=4_000, help="Cached Stage 2 validation datasets.")
+    p.add_argument("--stage2-test-sets", type=int, default=2_000, help="Cached Stage 2 test datasets.")
     p.add_argument(
         "--stage2-mc-bootstrap",
         action=argparse.BooleanOptionalAction,
@@ -117,11 +175,15 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Stage 3 hyperparameters
-    p.add_argument("--stage3-epochs", type=int, default=80)
-    p.add_argument("--stage3-batch-size", type=int, default=256)
-    p.add_argument("--stage3-lr", type=float, default=4e-4)
-    p.add_argument("--stage3-patience", type=int, default=15)
-    p.add_argument("--no-stage3-reinit-head", action="store_true")
+    p.add_argument("--stage3-epochs", type=int, default=80, help="Stage 3 maximum epochs.")
+    p.add_argument("--stage3-batch-size", type=int, default=256, help="Stage 3 datasets per batch.")
+    p.add_argument("--stage3-lr", type=float, default=4e-4, help="Stage 3 peak learning rate.")
+    p.add_argument("--stage3-patience", type=int, default=15, help="Stage 3 early-stopping patience (epochs).")
+    p.add_argument(
+        "--no-stage3-reinit-head",
+        action="store_true",
+        help="Keep the Stage 1 flow head weights instead of re-initialising the head for Stage 3.",
+    )
     p.add_argument(
         "--stage3-logit-mu",
         action=argparse.BooleanOptionalAction,
@@ -149,7 +211,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--jer-sigma", type=float, default=0.05, help="Jet energy resolution smearing scale.")
 
     # Evaluation
-    p.add_argument("--eval-samples", type=int, default=1000)
+    p.add_argument("--eval-samples", type=int, default=1000, help="Posterior samples per test dataset in evaluation.")
     return p.parse_args()
 
 
