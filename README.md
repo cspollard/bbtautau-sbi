@@ -2,6 +2,8 @@
 
 Simulation-based inference (SBI) over event ensembles in a relevant particle-physics setup: joint Bayesian inference of the di-Higgs signal strength $\mu_{HH}$ and the Higgs self-coupling modifier $\kappa_\lambda$ from $HH \to b\bar{b}\tau^+\tau^-$ events, using the PAIRS framework ([arXiv:2605.07972](https://arxiv.org/abs/2605.07972)).
 
+> **Results so far:** see [`FINDINGS.md`](FINDINGS.md). It covers the Stage 1 embedding against the classifier statistic, PAIRS against a binned classifier fit, and the settings behind each number.
+
 ## Layout
 
 - [`rivet/`](rivet/README.md) — Monte Carlo generation chain (MadGraph5_aMC@NLO -> Pythia 8 -> Rivet `tautaujets` analysis) that writes the per-process CSV event files (and `.csv.meta` files with `n_gen=`) consumed by the inference code.

@@ -40,7 +40,7 @@ Training a Deep Set or Transformer posterior estimator end-to-end on $N \sim 16{
   - **Test NLL (physical units):** `2.4638` (vs. Uniform Prior `5.0106`)
   - **MAE / RMAE:** `1.6788` / `0.1679` ($\mu_{HH}$), `1.1314` / `0.0754` ($\kappa_\lambda$)
   - **Calibration (ACAUC, 0 = exact):** `0.0049` (2D HPD), `0.0043` ($\mu_{HH}$ marginal), `0.0138` ($\kappa_\lambda$ marginal)
-  - **Discovery Significance ($Z_0^{\text{cal}}$):** Calibrated empirically against `bkg(mu=0)` null toys (`calibrate_discovery_significance` in [metrics.py](pairs_bbtautau/metrics.py)) to remove $\mu \ge 0$ boundary bias. On `1,000` prior-sampled null toys, the past run gave $Z_0^{\text{cal}} = 1.04\ [0.27, 2.20]$ for `PAIRS` on prior-sampled `SM(mu=1, kl=1)` vs `Binned(<=25b)+MCstat` at $2.27\ [1.08, 2.75]$. No CLI script computes these numbers; they come from the library functions `calibrate_discovery_significance`, `compute_mu_upper_limits_and_q0` ([metrics.py](pairs_bbtautau/metrics.py)) and `BinnedClassifierNuisanceModel` ([benchmarks.py](pairs_bbtautau/benchmarks.py)), which are exercised in the tests.
+  - **Discovery Significance ($Z_0^{\text{cal}}$):** Calibrated empirically against `bkg(mu=0)` null toys (`calibrate_discovery_significance` in [metrics.py](pairs_bbtautau/metrics.py)) to remove $\mu \ge 0$ boundary bias. On `1,000` prior-sampled null toys, the past run gave $Z_0^{\text{cal}} = 1.04\ [0.27, 2.20]$ for `PAIRS` on prior-sampled `SM(mu=1, kl=1)` vs `Binned(<=25b)+MCstat` at $2.27\ [1.08, 2.75]$. `run_pipeline.py` and `run_benchmarks.py` do not compute these numbers; `run_binned_classifier.py` (see "Binned-classifier comparison script" below) does, for both PAIRS and the binned classifier model.
 
 ---
 
@@ -60,6 +60,7 @@ Training a Deep Set or Transformer posterior estimator end-to-end on $N \sim 16{
 ## 3. Code Structure
 
 - `run_pipeline.py` — CLI entrypoint (`--stage {all,prepare,stage1,stage2,stage3,eval}`; see the stage table and flag tables in Section 5)
+- `run_binned_classifier.py` — PAIRS vs binned $\ln(1+s/b)$ nominal-classifier analysis on identical test sets (NLL, ACAUC, calibrated $Z_0$, $\mu_{95}$).
 - `run_benchmarks.py` — Reference/oracle posterior comparison (`rate_only`, `binned_2d`, optional `--with-nre-oracle`, and trained PAIRS from `<output-dir>/checkpoints/stage3_best.pt` if present; supports `--smoke`). Writes `benchmarks.json` and `figs/benchmark_comparison.png`.
 - `scan_embed_dim.py` — Embedding dimension $\ell$ sweep across seeds (defaults `--embed-dims 2 4 8 12 16 32 64`, `--seeds 123`; supports `--smoke`)
 - `check_llr_embedding.py` — Cheap Stage 1 sufficiency check: compares raw-event oracle $\ln(p_s/p_b)$ vs. linear/MLP probes on frozen $t_\omega(x)$
@@ -194,6 +195,19 @@ The nominal classifier and the `ln(1+s/b)` binned fit live in [benchmarks.py](pa
 
 - `train_nominal_classifier`: 50/50 `HH`($\kappa_\lambda=1$) vs background classifier; AdamW (`lr=5e-4`) with `CosineAnnealingLR` (`eta_min=1e-5`), early stopping (`patience=15` by default, `10` when called through `NominalClassifierImportanceSampler.fit`), and an optional wall-clock cap `max_seconds` (default `None` in `train_nominal_classifier`; `NominalClassifierImportanceSampler.fit` passes `max_seconds=180.0`, `epochs=30`, `batches_per_epoch=150`).
 - `BinnedClassifierNuisanceModel`: starts from `n_bins=25` equal-width bins of $\ln(1+s/b)$ between 0 and the 98% quantile of signal scores (open-ended first/last bins), then merges bins from the highest score downward until every bin has at least `min_sb_per_bin=0.5` expected signal-plus-background events; templates are marginalized over `n_nuis_samples=64` nuisance draws, with MC-stat terms from per-bin $\sum w^2$ templates (a moment-matched Gamma-Poisson, not an exact Barlow–Beeston treatment).
+
+### Binned-classifier comparison script (`run_binned_classifier.py`)
+
+```bash
+uv run python run_binned_classifier.py --output-dir outputs/default --device mps
+```
+
+Loads `<output-dir>/checkpoints/config.json` (lumi, k-factor, prior, data paths, model size), `stage3_best.pt` and `stage2_cache/agg_test.pt`. It trains a `NominalClassifier` on `train_s1` (validated on `val`) at the nominal nuisance point, builds `BinnedClassifierNuisanceModel` (templates from `train_s3`) and evaluates both methods on test-split datasets:
+
+- **prior sets**: the same theta draws as the PAIRS `agg_test` (events re-sampled; PAIRS is re-evaluated on exactly these sets, and also reported on the cached `agg_test`): test NLL, RMAE, ACAUC (2D HPD, mu and kl marginals);
+- **null sets** ($\mu=0$, $\kappa_\lambda\sim$ prior) and **SM sets** ($\mu=1,\kappa_\lambda=1$): kl-marginalised $p(\mu\mid X)$ on the grid gives $q_0$, calibrated $Z_0$ (`calibrate_discovery_significance`) and 95% upper limits $\mu_{95}$ (`compute_mu_upper_limits_and_q0`), identically for both methods.
+
+Flags: `--output-dir`, `--n-bins 25`, `--min-sb-per-bin 0.5`, `--binned-nuisances {nominal,config}` (default `nominal`; `config` marginalises the saved nuisance model with `--n-nuis-samples 64`), `--no-mc-stat`, `--clf-epochs 30 --clf-batches 150 --clf-patience 10`, `--n-null-sets 1000`, `--n-sm-sets 1000`, `--n-mu-grid 61 --n-kl-grid 71`, `--eval-samples 1000`, `--seed`, `--device`. Outputs: `<output-dir>/binned_classifier/comparison.json` and `figs/pairs_vs_binned.png`. Caveat: test datasets are always drawn at the nominal nuisance point (no nuisance shifts of the data), so for `norm`/`norm_shape` runs the comparison is not a test of nuisance robustness.
 
 ### Standard Verification Checklist (Per Training Run)
 

@@ -143,7 +143,7 @@ def parse_args() -> argparse.Namespace:
         help="Set-level nuisance mode: stat_only, norm, or norm_shape (norm + JES/TES/JER).",
     )
     p.add_argument("--bkg-norm-sigma", type=float, default=0.50, help="Log-normal sigma for top/DYbb/ZH.")
-    p.add_argument("--hh-norm-sigma", type=float, default=0.06, help="Log-normal sigma for HH (LHCHWG ~6%).")
+    p.add_argument("--hh-norm-sigma", type=float, default=0.06, help="Log-normal sigma for HH (LHCHWG ~6%%).")
     p.add_argument("--jes-sigma", type=float, default=0.03, help="Jet energy scale log-normal sigma.")
     p.add_argument("--tes-sigma", type=float, default=0.03, help="Tau energy scale log-normal sigma.")
     p.add_argument("--jer-sigma", type=float, default=0.05, help="Jet energy resolution smearing scale.")

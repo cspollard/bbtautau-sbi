@@ -7,6 +7,17 @@ TODOs
 - uncertainty on e.g. sumET in top?
 - jES/jER and uncertainties
 - event-wide transformer?
+- simplify the per-event inputs: drop the 16 hand-built event-level invariants
+  (`evt_invariants` in `data.py`: masses, pT's, ΔR, H_T, ...) and the derived
+  per-jet kinematics (log pT, η, cos/sin φ, log|p|), and feed only whitened
+  (px, py, pz) plus the tag bits (b, c, τ) per object into the set transformer
+  (`PerEventEmbedder` in `models.py`). Compare against the current inputs on Stage 1 val NLL, the
+  `check_llr_embedding.py` AUC vs the raw oracle, and test NLL. Watch: jets are
+  massless in the CSV, so (px, py, pz) is the full per-jet information; the
+  transformer may need more depth/width to learn pair masses itself; heavy-tailed
+  momenta may need a log/signed-log transform before whitening; `n_jets` beyond
+  `max_jets` is currently passed via the invariants and would be lost; the
+  JES/TES/JER shape nuisances act on (px, py, pz) directly, so they keep working
 - [x] faster data loading (selected events cached to `cache/*.npz` in `data.py`)
 - tau- and b-tagging
 - fake taus and b-jets
