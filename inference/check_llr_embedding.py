@@ -88,9 +88,9 @@ def _sample_balanced_emb(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Compare raw oracle ln(p_s/p_b) vs PAIRS-embedding classifier")
-    p.add_argument("--checkpoint", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs/cmp_m2_iw/checkpoints/stage1_best.pt")
-    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs/cmp_m2_iw")
-    p.add_argument("--embed-dim", type=int, default=16)
+    p.add_argument("--checkpoint", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs/checkpoints/stage1_best.pt")
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs")
+    p.add_argument("--embed-dim", type=int, default=None, help="Only used when no config.json sits next to the checkpoint.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--seed", type=int, default=123)
@@ -98,7 +98,13 @@ def main() -> None:
 
     seed_everything(args.seed)
     device = resolve_device(args.device)
-    cfg = PairsConfig(data=DataConfig(hh_k_factor=3.0), model=ModelConfig(embed_dim=args.embed_dim))
+    saved_cfg_path = args.checkpoint.parent / "config.json"
+    if saved_cfg_path.exists():
+        cfg = PairsConfig.load_json(saved_cfg_path)
+        print(f"[check_llr] Loaded config from {saved_cfg_path} (embed_dim={cfg.model.embed_dim}, k_factor={cfg.data.hh_k_factor})")
+    else:
+        print(f"[check_llr][WARNING] {saved_cfg_path} not found; using defaults (k_factor=3.0, embed_dim={args.embed_dim or 16}).")
+        cfg = PairsConfig(data=DataConfig(hh_k_factor=3.0), model=ModelConfig(embed_dim=args.embed_dim or 16))
     prior = UniformPrior2D(cfg.prior)
 
     processes = load_or_build_process_cache(cfg.data)
@@ -144,7 +150,7 @@ def main() -> None:
     oracle.eval()
 
     # 3. Train linear and MLP classifiers purely on frozen PAIRS embeddings t_omega(x)
-    d_emb = args.embed_dim
+    d_emb = cfg.model.embed_dim
     lin_clf = nn.Linear(d_emb, 1).to(device)
     mlp_clf = nn.Sequential(
         nn.Linear(d_emb, 64), nn.LayerNorm(64), nn.SiLU(),

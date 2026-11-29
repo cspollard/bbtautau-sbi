@@ -1,7 +1,7 @@
 
 source setup.sh
 
-for f in HH-rw higgs # top ZH DYbb
+for f in HH higgs # top ZH DYbb
 do
   source runPythiaRivet.sh $f &
 done

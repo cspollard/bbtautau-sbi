@@ -544,6 +544,13 @@ class PairsModel(nn.Module):
     ) -> torch.Tensor:
         """Exact log q(theta | T_bar, N) in physical parameter units (Jacobian included)."""
         ctx = self.build_context(t_bar, counts)
+        return self.log_prob_theta(theta_phys, ctx)
+
+    def log_prob_theta(self, theta_phys: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
+        """log q(theta | ctx) in physical units (all Jacobians included).
+
+        theta_phys: (..., 2); ctx broadcastable to theta_phys.shape[:-1] + (ctx_dim,).
+        """
         theta_std = self.standardize_theta(theta_phys)
         logp_std = self.flow_head.log_prob(theta_std, ctx)
         if bool(self.logit_mu_enabled.item()):

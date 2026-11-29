@@ -40,3 +40,13 @@ with `Z(θ,ψ) = (1−θ)·E_bkg[h] + θ·E_sig[h | ψ]` (or from the rejection-
 ## Validation
 
 Test first on a small case with a known reference (e.g. the paper's bump hunt, compared against MCMC at N=100). Check posterior width and calibration across ψ and θ, comparing weighted-tilt training against an unweighted baseline.
+
+## Implementation status
+
+What is implemented (see `inference/pairs_bbtautau/`) is a **defensive mixture proposal**, a close relative of the tilt `h = 1 + λ·ŵ` above rather than the recipe verbatim:
+
+- `NominalClassifierImportanceSampler` (`benchmarks.py`) trains a `NominalClassifier` (HH kl=1 vs background) and returns per-event scores `s(x) = sigmoid(logit(x))` through `score_split` (this satisfies the `EventImportanceSampler` protocol in `physics.py`). `--stage1-clf-is` in `run_pipeline.py` enables it via `train_stage1` (`stages.py`).
+- `ProcessSampler` (`physics.py`, constructed with `event_scores=`) builds, per background process and for the signal envelope, the score-tilted distribution `q_score ∝ p · s` and samples from the 50/50 mixture `q = 0.5·p + 0.5·q_score`. Each sampled event carries the weight `p/q` (`bkg_prop_iw`, `hh_env_prop_iw`), so the per-event weight lies in `(0, 2]` and a set of N events in `(0, 2^N]`. The tilt is therefore `h = 0.5 + 0.5·s/E_p[s]`-like, bounded below (requirement 5) and the normalization `Z` is computed numerically per process from the finite pool rather than as a function of (θ, ψ).
+- Weights are computed from the proposal actually sampled from (requirement 1). The mixture is formed per process/nominal weight pool; check `physics.py` before relying on exact θ/ψ-dependent normalization for the signal (kl reweighting and nuisance rate multipliers are applied through the base weights `p`).
+- The weighted Stage 1 loss without a classifier (`--stage1-iw`, fixed 50/50 bkg/HH proposal) is described in `inference/WeightedPAIRS.md`; the "enrich θ" alternative corresponds to `--no-stage1-iw --stage1-mu-max 150`. The "mixture-label weights" and "Stage 3 with small Nθ" alternatives are not implemented.
+- Test: `test_stage1_custom_importance_sampler_unbiased` in `inference/tests/test_pairs.py`.

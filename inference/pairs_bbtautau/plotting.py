@@ -72,18 +72,24 @@ def plot_yields_vs_kl(
     processes: dict[str, ProcessData],
     prior_cfg: PriorConfig,
     out_dir: Path,
+    hh_k_factor: float = 1.0,
+    lumi_pb_inv: float = 100_000.0,
 ) -> Path:
-    """Plot HH expected signal yield vs kappa_lambda and background yields."""
+    """Plot HH expected signal yield vs kappa_lambda and background yields.
+
+    hh_k_factor scales the HH yields (as in ProcessSampler); lumi_pb_inv is only used for axis labels.
+    """
+    lumi_label = f"{lumi_pb_inv / 1000.0:g} fb$^{{-1}}$"
     kl_grid = np.linspace(prior_cfg.kl_min, prior_cfg.kl_max, 200)
     hh = processes["HH"]
-    yields_mu1 = np.array([compute_hh_weights(hh.weights, 1.0, kl).sum() for kl in kl_grid])
+    yields_mu1 = hh_k_factor * np.array([compute_hh_weights(hh.weights, 1.0, kl).sum() for kl in kl_grid])
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.3))
     ax1.plot(kl_grid, yields_mu1, lw=2.2, color="#1f77b4", label="$\\mu_{HH} = 1$")
     ax1.plot(kl_grid, 5.0 * yields_mu1, lw=1.8, ls="--", color="#ff7f0e", label="$\\mu_{HH} = 5$")
     ax1.axvline(1.0, color="crimson", ls=":", lw=1.4, label="SM $\\kappa_\\lambda = 1$")
     ax1.set_xlabel("$\\kappa_\\lambda$")
-    ax1.set_ylabel("Expected $HH \\to bb\\tau\\tau$ Yield (100 fb$^{-1}$)")
+    ax1.set_ylabel(f"Expected $HH \\to bb\\tau\\tau$ Yield ({lumi_label})")
     ax1.set_title("Selected $HH$ Signal Yield vs $\\kappa_\\lambda$")
     ax1.legend()
     ax1.grid(alpha=0.25)
@@ -95,12 +101,12 @@ def plot_yields_vs_kl(
         processes["DYbb"].weights[:, 0].sum(),
         processes["ZH"].weights[:, 0].sum(),
         processes["higgs"].weights[:, 0].sum(),
-        processes["HH"].weights[:, 0].sum(),
+        hh_k_factor * processes["HH"].weights[:, 0].sum(),
     ]
     colors = ["#4c72b0", "#55a868", "#c44e52", "#8172b3", "#dd8452"]
     bars = ax2.bar(names, vals, color=colors)
     ax2.set_yscale("log")
-    ax2.set_ylabel("Expected Yield (100 fb$^{-1}$, log scale)")
+    ax2.set_ylabel(f"Expected Yield ({lumi_label}, log scale)")
     ax2.set_title("Selected Event Yields per Process")
     ax2.grid(axis="y", alpha=0.25)
     for bar, val in zip(bars, vals):
@@ -177,11 +183,10 @@ def plot_posterior_contours(
         return paths
 
     # Dedicated SM corner-like plot (index 0 if SM is first)
-    sm_idx = 0
-    for i in range(n_bench):
-        if np.allclose(bench_agg["theta"][i], [1.0, 1.0], atol=1e-3):
-            sm_idx = i
-            break
+    # Pick the benchmark closest to the SM point (1, 1); it is titled with its actual theta.
+    dist_sm = np.linalg.norm(np.asarray(bench_agg["theta"]) - np.array([1.0, 1.0]), axis=1)
+    sm_idx = int(np.argmin(dist_sm))
+    is_sm = bool(dist_sm[sm_idx] < 1e-3)
 
     mg, kg, dens, samples = _posterior_grid_and_samples(
         model,
@@ -227,7 +232,8 @@ def plot_posterior_contours(
     ax_top.axvline(th_true[0], color="crimson", ls="--", lw=1.4)
     ax_top.set_ylabel("Density")
     ax_top.tick_params(labelbottom=False)
-    ax_top.set_title(f"SM Joint Posterior ($N = {n_obs:,}$, $N_{{HH}} = {n_hh}$)")
+    sm_label = "SM" if is_sm else f"Nearest-to-SM ($\\mu_{{HH}}={th_true[0]:.2f}$, $\\kappa_\\lambda={th_true[1]:.2f}$)"
+    ax_top.set_title(f"{sm_label} Joint Posterior ($N = {n_obs:,}$, $N_{{HH}} = {n_hh}$)")
 
     ax_right.hist(in_kl, bins=35, density=True, orientation="horizontal", color="#4c72b0", alpha=0.65)
     if len(in_kl) > 10:

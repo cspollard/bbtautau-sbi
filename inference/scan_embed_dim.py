@@ -9,6 +9,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 
 from pairs_bbtautau.config import (
     DEFAULT_INFERENCE_DIR,
@@ -154,24 +155,28 @@ def main() -> None:
     (args.output_dir / "embed_dim_scan.json").write_text(json.dumps(results_list, indent=2) + "\n")
 
     fig, axes = plt.subplots(1, 3, figsize=(13, 4))
-    dims = [r["embed_dim"] for r in results_list]
-    axes[0].plot(dims, [r["test_nll"] for r in results_list], "o-")
-    axes[0].set_xscale("log", base=2)
-    axes[0].set_xlabel(r"Embedding dim $\ell$")
-    axes[0].set_ylabel("Test NLL (nats)")
-    axes[0].set_title(r"Test NLL vs $\ell$")
+    dims = sorted({r["embed_dim"] for r in results_list})
 
-    axes[1].plot(dims, [r["rmae_mean"] for r in results_list], "s-", color="#d97724")
-    axes[1].set_xscale("log", base=2)
-    axes[1].set_xlabel(r"Embedding dim $\ell$")
-    axes[1].set_ylabel("Mean RMAE")
-    axes[1].set_title(r"Mean RMAE vs $\ell$")
+    def _agg(key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Per-dim mean and min/max across seeds."""
+        vals = [np.array([r[key] for r in results_list if r["embed_dim"] == d]) for d in dims]
+        mean = np.array([v.mean() for v in vals])
+        lo = np.array([v.min() for v in vals])
+        hi = np.array([v.max() for v in vals])
+        return mean, mean - lo, hi - mean
 
-    axes[2].plot(dims, [r["acauc_2d_hpd"] for r in results_list], "^-", color="#2ca02c")
-    axes[2].set_xscale("log", base=2)
-    axes[2].set_xlabel(r"Embedding dim $\ell$")
-    axes[2].set_ylabel("ACAUC (2D HPD)")
-    axes[2].set_title(r"Calibration vs $\ell$")
+    panels = [
+        ("test_nll", "o-", None, "Test NLL (nats)", r"Test NLL vs $\ell$"),
+        ("rmae_mean", "s-", "#d97724", "Mean RMAE", r"Mean RMAE vs $\ell$"),
+        ("acauc_2d_hpd", "^-", "#2ca02c", "ACAUC (2D HPD)", r"Calibration vs $\ell$"),
+    ]
+    for ax, (key, fmt, color, ylabel, title) in zip(axes, panels):
+        mean, err_lo, err_hi = _agg(key)
+        ax.errorbar(dims, mean, yerr=[err_lo, err_hi], fmt=fmt, color=color, capsize=3)
+        ax.set_xscale("log", base=2)
+        ax.set_xlabel(r"Embedding dim $\ell$")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title + " (mean, min/max over seeds)")
 
     fig.tight_layout()
     fig.savefig(args.output_dir / "figs" / "embed_dim_scan.png", dpi=150)

@@ -79,37 +79,15 @@ namespace Rivet {
 
       csv.open(csvname);
 
+      // Nominal (index-0) kappa_lambda of the sample, used to name the nominal
+      // weight column of weighted (reweighted HH) samples, e.g. weight_kl1.
+      nominalkl = getOption("nominalkl", "1");
+
       eventnumber = 0;
 
-      csv
-        << "eventnumber"
-        << ","
-        << "btagged"
-        << ","
-        << "ctagged"
-        << ","
-        << "tautagged"
-        << ","
-        << "px"
-        << ","
-        << "py"
-        << ","
-        << "pz"
-        << ","
-        << "weight_nom";
-
-      if (weighted)
-        csv
-          << ","
-          << "weight_kl0"
-          << ","
-          << "weight_kl2";
-
-      csv << endl;
-
-      cout
-        << "WARNING: THIS ASSUMES THAT THE FIRST TWO WEIGHTS CORRESPOND TO kL = 0 and kL = 2!!!"
-        << endl;
+      // The header is written on the first event, once the HepMC weight names
+      // are known (see writeHeader).
+      headerwritten = false;
 
       return;
     }
@@ -118,6 +96,7 @@ namespace Rivet {
     /// Perform the per-event analysis
     void analyze(const Event& event) {
 
+      if (!headerwritten) writeHeader(event.genEvent());
 
       // Retrieve dressed leptons, sorted by pT
       const Jets& jets = 
@@ -172,14 +151,9 @@ namespace Rivet {
           << ","
           << wnom;
 
-        if (weighted) {
-          float w0 = wgts[1], w2 = wgts[2];
-          csv
-            << ","
-            << w0
-            << ","
-            << w2;
-        }
+        // Reweighted columns, in the order announced in the header.
+        for (size_t iw : rwindices)
+          csv << "," << wgts[iw] * weightscale;
 
         csv << endl;
 
@@ -194,6 +168,7 @@ namespace Rivet {
 
     /// Normalise histograms etc., after the run
     void finalize() {
+      if (!headerwritten) writeHeader(nullptr);
       csv.close();
       ofstream meta(csvname + ".meta");
       meta << "n_gen=" << eventnumber << endl;
@@ -204,7 +179,46 @@ namespace Rivet {
     /// @}
 
     private:
+
+      /// Write the CSV header. For weighted samples the weight columns are
+      /// named from the HepMC weight names, so downstream code can select them
+      /// by name rather than by position:
+      ///   weight_kl<nominalkl>   nominal weight (HepMC index 0)
+      ///   weight_<name>          every other weight whose name starts with "kl"
+      ///                          (MadGraph reweighting names, e.g. kl0, kl2, kl10)
+      /// Unweighted samples get a single weight_nom column.
+      void writeHeader(const GenEvent* genevent) {
+        csv << "eventnumber,btagged,ctagged,tautagged,px,py,pz";
+
+        rwindices.clear();
+        if (!weighted) {
+          csv << ",weight_nom";
+        } else {
+          csv << ",weight_kl" << nominalkl;
+          if (genevent) {
+            const vector<string> names = HepMCUtils::weightNames(*genevent);
+            for (size_t i = 1; i < names.size(); i++) {
+              if (names[i].rfind("kl", 0) == 0) {
+                rwindices.push_back(i);
+                csv << ",weight_" << names[i];
+              }
+            }
+          }
+          if (rwindices.size() < 2)
+            cout
+              << "WARNING: fewer than two 'kl*' reweighting weights found; "
+              << "kappa_lambda reweighting needs at least three kl points in total."
+              << endl;
+        }
+
+        csv << endl;
+        headerwritten = true;
+      }
+
       bool weighted;
+      bool headerwritten;
+      string nominalkl;
+      vector<size_t> rwindices;
       double weightscale;
       string csvname;
       ofstream csv;

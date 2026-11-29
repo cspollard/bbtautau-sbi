@@ -206,6 +206,7 @@ class PairsConfig:
             data=DataConfig(**data_dict),
             model=ModelConfig(**raw["model"]),
             train=TrainConfig(**raw["train"]),
+            nuisance=NuisanceConfig(**raw["nuisance"]) if "nuisance" in raw else NuisanceConfig(),
             output_dir=Path(raw["output_dir"]),
         )
 

@@ -1,5 +1,7 @@
 # Weighted PAIRS: Exact MC-Stat Marginalization & Weighted Stage 1 Shortcut
 
+> **Implementation pointers.** The MC-bootstrap (Section 1) is `--stage2-mc-bootstrap` (default on; `run_stage2` and `VectorizedAggregateSampler` in `pairs_bbtautau/stages.py`, tested by `test_mc_bootstrap_exact_variance`). The importance-weighted Stage 1 shortcut (Section 2) is `--stage1-iw` (default on; the fixed 50/50 bkg/`HH` proposal $q_0$ and exact set weights are built in `ProcessSampler` in `pairs_bbtautau/physics.py` and consumed by `train_stage1` in `pairs_bbtautau/stages.py`; tested by `test_stage1_importance_weighted_and_m_max`). Optional classifier-based defensive tilting on top of this is described in [../Importance.md](../Importance.md).
+
 This note sketches two theoretical results for extending **PAIRS** ([arXiv:2605.07972](https://arxiv.org/abs/2605.07972)) to weighted collider Monte Carlo samples:
 1. **Exact MC-stat uncertainty marginalization** via Poisson bootstrapping of MC event weights.
 2. **Generalization of PAIRS Stage 1 to weighted (and signed-weight) events**, yielding an importance-weighted Stage 1 shortcut that eliminates per-$\theta$ CDF resampling.

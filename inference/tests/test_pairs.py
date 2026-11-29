@@ -46,6 +46,46 @@ def test_quadratic_kappa_lambda_reweighting_exact_points():
         np.testing.assert_allclose(compute_hh_weights(w, 2.5, kl, clamp_negative=True), expected, rtol=1e-10, atol=1e-14)
 
 
+def test_csv_weight_columns_selected_by_header_name(tmp_path: Path):
+    """HH weights are read by column name and mapped onto the (kl=1, 0, 2) basis, whatever
+    the nominal kappa_lambda or column order (e.g. a kl=5 sample reweighted to kl0, kl2, kl1, kl10)."""
+    jets = [
+        ("1,1,0", "60.0,0.0,0.0"),
+        ("1,1,0", "-40.0,30.0,20.0"),
+        ("0,0,1", "0.0,50.0,10.0"),
+        ("0,0,1", "0.0,-45.0,-10.0"),
+    ]
+    # Per-event weights quadratic in kl: w(kl) = a + b kl + c kl^2
+    coeffs = [(0.3, -0.2, 0.05), (0.1, 0.4, 0.02)]
+    w = lambda abc, kl: abc[0] + abc[1] * kl + abc[2] * kl**2  # noqa: E731
+    order = [5.0, 0.0, 2.0, 1.0, 10.0]  # nominal kl=5 first, as tautaujets.cc writes it
+
+    header = "eventnumber,btagged,ctagged,tautagged,px,py,pz," + ",".join(
+        ["weight_kl5", "weight_kl0", "weight_kl2", "weight_kl1", "weight_kl10"]
+    )
+    rows = [header]
+    for ev, abc in enumerate(coeffs):
+        wstr = ",".join(f"{w(abc, k):.12g}" for k in order)
+        rows += [f"{ev},{tags},{p},{wstr}" for tags, p in jets]
+    csv_path = tmp_path / "HH.csv"
+    csv_path.write_text("\n".join(rows) + "\n")
+
+    proc = parse_and_select_process(csv_path, name="HH", max_jets=8, lumi_pb_inv=2.0)
+    expected = np.array([[w(abc, k) for k in (1.0, 0.0, 2.0)] for abc in coeffs]) * 2.0 / 2
+    np.testing.assert_allclose(proc.weights, expected, rtol=1e-9)
+
+    # Same physics with columns shuffled and no kl=1 point: Lagrange mapping from (5, 0, 10).
+    header2 = "eventnumber,btagged,ctagged,tautagged,px,py,pz,weight_kl10,weight_kl5,weight_kl0"
+    rows2 = [header2]
+    for ev, abc in enumerate(coeffs):
+        wstr = ",".join(f"{w(abc, k):.12g}" for k in (10.0, 5.0, 0.0))
+        rows2 += [f"{ev},{tags},{p},{wstr}" for tags, p in jets]
+    csv2 = tmp_path / "HH2.csv"
+    csv2.write_text("\n".join(rows2) + "\n")
+    proc2 = parse_and_select_process(csv2, name="HH", max_jets=8, lumi_pb_inv=2.0)
+    np.testing.assert_allclose(proc2.weights, expected, rtol=1e-9)
+
+
 def test_csv_selection_and_split_yield_preservation(tmp_path: Path):
     # Create tiny synthetic CSV with 3 events: 1 passes selection, 1 fails m_bb, 1 fails 2b+2tau
     csv_path = tmp_path / "toy.csv"
@@ -744,6 +784,29 @@ def test_logit_mu_jacobian_and_bounds() -> None:
         dkl = float(kl_g[1] - kl_g[0])
         integral = float(torch.exp(lp).sum().item()) * dmu * dkl
         assert 0.90 < integral < 1.10
+
+
+def test_sample_logprob_matches_log_prob_from_aggregates_logit_mu() -> None:
+    import math
+    mcfg = ModelConfig(embed_dim=8, flow_num_transforms=2, flow_hidden_dim=16, flow_num_bins=6, context_hidden_dim=16)
+    model = PairsModel(11, 16, torch.zeros(2), torch.ones(2), mcfg)
+    model.set_theta_stats(
+        torch.tensor([0.0, 2.5]), torch.tensor([math.pi / math.sqrt(3.0), 4.0]),
+        logit_mu=True, mu_min=0.0, mu_max=10.0,
+    )
+    model.eval()
+    tb = torch.randn(2, 8)
+    cnt = torch.tensor([50, 200], dtype=torch.long)
+    with torch.no_grad():
+        samples = model.sample_from_aggregates(tb, cnt, num_samples=7)  # (2, 7, 2)
+        cond = model.build_context(tb, cnt)
+        cond_rep = cond.unsqueeze(1).expand(-1, 7, -1)
+        lp_samples = model.log_prob_theta(samples, cond_rep)
+        for i in range(2):
+            ref = model.log_prob_from_aggregates(
+                samples[i], tb[i : i + 1].expand(7, -1), cnt[i : i + 1].expand(7)
+            )
+            assert torch.allclose(lp_samples[i], ref, atol=1e-4)
 
 
 def test_stage3_uniform_base_bounds_and_integral(tmp_path: Path) -> None:

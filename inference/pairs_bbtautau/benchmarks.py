@@ -5,6 +5,11 @@ Provides centralized implementations of:
 2. Rate-only analytical Poisson posterior p(theta | N)
 3. Binned 2D Poisson likelihood posterior over (m_bbtt, m_bb)
 4. Stat-only unbinned N=1 Neural Ratio Estimation (NRE) oracle p(theta | X_N)
+
+Likelihood / classifier models defined here: BinnedLikelihoodModel (m_bbtt, m_bb histogram),
+SingleEventNREOracle, NominalClassifier (+ NominalClassifierImportanceSampler) and
+BinnedClassifierNuisanceModel (binned ln(1+s/b) classifier-score likelihood with nuisance
+marginalization over templates and moment-matched Gamma-Poisson MC-stat treatment).
 """
 
 from __future__ import annotations
@@ -474,9 +479,12 @@ def train_nre_oracle(
     batch_size: int = 512,
     lr: float = 5e-4,
     seed: int = 123,
-    mu_max_train: float = 300.0,
+    mu_max_train: float | None = None,
 ) -> SingleEventNREOracle:
-    """Train N=1 NRE oracle distinguishing (x, theta) ~ p(x|theta)p(theta) vs p_ref(x)p(theta)."""
+    """Train N=1 NRE oracle distinguishing (x, theta) ~ p(x|theta)p(theta) vs p_ref(x)p(theta).
+
+    mu_max_train=None uses prior.mu_max (the analysis prior range).
+    """
     train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
     val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor)
 
@@ -535,54 +543,6 @@ def train_nre_oracle(
 
     model.load_state_dict(best_state)
     return model
-
-
-class NominalClassifierImportanceSampler:
-    """Importance sampler using a trained NominalClassifier surrogate (sigmoid(logit) scores)."""
-
-    def __init__(self, classifier: NominalClassifier, device: torch.device) -> None:
-        self.classifier = classifier
-        self.device = device
-
-    @classmethod
-    def fit(
-        cls,
-        train_split: SplitDataset,
-        val_split: SplitDataset,
-        cfg: ModelConfig,
-        device: torch.device,
-        hh_k_factor: float = 1.0,
-        epochs: int = 30,
-        batches_per_epoch: int = 150,
-        batch_size: int = 512,
-        patience: int = 10,
-        max_seconds: float | None = 180.0,
-        seed: int = 123,
-    ) -> "NominalClassifierImportanceSampler":
-        clf = train_nominal_classifier(
-            train_split=train_split,
-            val_split=val_split,
-            cfg=cfg,
-            device=device,
-            hh_k_factor=hh_k_factor,
-            epochs=epochs,
-            batches_per_epoch=batches_per_epoch,
-            batch_size=batch_size,
-            patience=patience,
-            max_seconds=max_seconds,
-            seed=seed,
-        )
-        return cls(clf, device)
-
-    def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
-        scores: dict[str, np.ndarray] = {}
-        for pname, pool in split.processes.items():
-            logits = self.classifier.score_arrays(
-                pool.jet_features, pool.jet_mask, pool.evt_features, device=self.device
-            ).astype(np.float64)
-            probs = np.where(logits >= 0.0, 1.0 / (1.0 + np.exp(-logits)), np.exp(logits) / (1.0 + np.exp(logits)))
-            scores[pname] = probs
-        return scores
 
 
 @torch.no_grad()
@@ -1016,7 +976,8 @@ class BinnedClassifierNuisanceModel:
             ll_per_psi = n_log_lam - sum_lam[None, :, :, :] - const[:, None, None, None]
             return logsumexp(ll_per_psi, axis=1) - math.log(self.bkg_templates.shape[0])
 
-        # Exact Gamma-Poisson (Negative Binomial) marginalization over finite-MC template variance
+        # Moment-matched Gamma-Poisson (Negative Binomial) marginalization over finite-MC template variance
+        # (Gamma shape/rate matched to the template mean and MC variance; not an exact marginalization)
         hh_w2_kl = np.einsum("ka,kc,racb->rkb", c_mat, c_mat, self.hh_w2_templates)  # (R, n_kl, B)
         var_mc = np.maximum(
             self.bkg_w2_templates[:, None, None, :] + (mu_grid[None, :, None, None] ** 2) * hh_w2_kl[:, None, :, :],

@@ -64,17 +64,31 @@ def main() -> None:
 
     seed_everything(args.seed)
     device = resolve_device(args.device)
-    cfg = PairsConfig(
-        prior=PriorConfig(),
-        data=DataConfig(
-            data_dir=args.data_dir,
-            cache_dir=args.cache_dir,
-            lumi_pb_inv=args.lumi,
-            hh_k_factor=args.k_factor,
-        ),
-        model=ModelConfig(),
-        output_dir=args.output_dir,
-    )
+    saved_cfg_path = args.output_dir / "checkpoints" / "config.json"
+    if saved_cfg_path.exists():
+        cfg = PairsConfig.load_json(saved_cfg_path)
+        cfg.output_dir = args.output_dir
+        print(
+            f"[run_benchmarks] Loaded saved config from {saved_cfg_path} "
+            f"(lumi={cfg.data.lumi_pb_inv}, k_factor={cfg.data.hh_k_factor}, embed_dim={cfg.model.embed_dim}); "
+            "--lumi/--k-factor/--data-dir/--cache-dir are ignored."
+        )
+    else:
+        print(
+            f"[run_benchmarks][WARNING] {saved_cfg_path} not found; using default PairsConfig with CLI "
+            "--lumi/--k-factor. A trained checkpoint (if any) may not match these settings."
+        )
+        cfg = PairsConfig(
+            prior=PriorConfig(),
+            data=DataConfig(
+                data_dir=args.data_dir,
+                cache_dir=args.cache_dir,
+                lumi_pb_inv=args.lumi,
+                hh_k_factor=args.k_factor,
+            ),
+            model=ModelConfig(),
+            output_dir=args.output_dir,
+        )
     prior = UniformPrior2D(cfg.prior)
 
     processes = load_or_build_process_cache(cfg.data)

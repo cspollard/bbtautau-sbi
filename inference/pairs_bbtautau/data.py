@@ -180,7 +180,7 @@ def _compute_event_invariants_from_full_jets(
     m_bb = _massless_invariant_mass(p3, is_b)
     m_tt = _massless_invariant_mass(p3, is_tau)
 
-    # Extract exact 2 b-jets and 2 tau-jets per event (already sorted by pT descending)
+    # Extract exact 2 b-jets and 2 tau-jets per event (row-major nonzero order; pT sorting is done below)
     b_rows, b_cols = np.nonzero(is_b)
     t_rows, t_cols = np.nonzero(is_tau)
     b_p3 = p3[b_rows, b_cols].reshape(n_evt, 2, 3)
@@ -257,9 +257,10 @@ def featurize_raw_jets(
     jet_mask: np.ndarray,
     stats: FeatureStats,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Recompute standardized (jet_features, evt_features, pass_mass_window) from raw_jets.
+    """Recompute standardized (jet_features, evt_features, pass_tag_sel) from raw_jets.
 
-    Used when shape nuisances (JES/TES/JER) modify jet 3-momenta.
+    Used when shape nuisances (JES/TES/JER) modify jet 3-momenta. pass_tag_sel is True for events
+    with exactly 2 b-tagged and 2 tau-tagged jets (a tag-count cut only; no mass-window cut is applied).
     """
     is_b = jet_mask & (raw_jets[..., 0] == 1.0)
     is_tau = jet_mask & (raw_jets[..., 2] == 1.0) & (~is_b)
@@ -267,7 +268,7 @@ def featurize_raw_jets(
 
     n_evt = raw_jets.shape[0]
     invs = np.zeros((n_evt, len(EVENT_FEATURE_NAMES)), dtype=np.float32)
-    pass_window = np.zeros(n_evt, dtype=bool)
+    pass_tag_sel = np.zeros(n_evt, dtype=bool)
 
     if np.any(has_2b2t):
         p3 = raw_jets[has_2b2t, :, 3:6].astype(np.float64)
@@ -276,12 +277,95 @@ def featurize_raw_jets(
             p3, is_b[has_2b2t], is_tau[has_2b2t], jet_counts
         )
         invs[has_2b2t] = invs_sub
-        pass_window[has_2b2t] = True
+        pass_tag_sel[has_2b2t] = True
 
     raw_jf = _compute_jet_kinematic_features(raw_jets, jet_mask)
     jf_std = ((raw_jf - stats.jet_mean) / stats.jet_std) * jet_mask[..., None].astype(np.float32)
     ef_std = (invs - stats.evt_mean) / stats.evt_std
-    return jf_std.astype(np.float32), ef_std.astype(np.float32), pass_window
+    return jf_std.astype(np.float32), ef_std.astype(np.float32), pass_tag_sel
+
+
+_JET_COLUMNS = ("eventnumber", "btagged", "ctagged", "tautagged", "px", "py", "pz")
+_KL_BASIS = (1.0, 0.0, 2.0)  # column order of HH weights used everywhere downstream (nom, kl0, kl2)
+
+
+def _parse_kl_column(name: str) -> float | None:
+    """kappa_lambda of a weight column: weight_kl<x> -> x ('p' = '.', 'm' = '-'); legacy weight_nom -> None."""
+    if not name.startswith("weight_kl"):
+        return None
+    tag = name[len("weight_kl"):].replace("p", ".").replace("m", "-")
+    try:
+        return float(tag)
+    except ValueError as exc:
+        raise ValueError(f"Cannot parse kappa_lambda from weight column {name!r}") from exc
+
+
+def _read_weight_columns(rows: np.ndarray, header: list[str], csv_path: Path) -> np.ndarray:
+    """Return per-event weights selected by header name.
+
+    * Only ``weight_nom``: unweighted background sample -> shape (N, 1).
+    * ``weight_kl<x>`` columns (written by rivet/tautaujets.cc from the HepMC weight
+      names): HH sample with kappa_lambda reweighting. Any three distinct kappa_lambda
+      points determine the quadratic w(kl) exactly, so the weights are mapped onto the
+      (kl=1, kl=0, kl=2) basis used downstream via Lagrange interpolation -> shape (N, 3).
+      Extra points are used as a consistency check.
+    * Legacy HH files (``weight_nom, weight_kl0, weight_kl2``) are read with
+      ``weight_nom`` taken as kl=1; this is only correct for samples generated at kl=1.
+    """
+    wcols = [(i, h) for i, h in enumerate(header) if h.startswith("weight_")]
+    if [h for _, h in wcols] == ["weight_nom"]:
+        return rows[:, [wcols[0][0]]]
+
+    points: dict[float, int] = {}
+    legacy_nom = None
+    for i, h in wcols:
+        kl = _parse_kl_column(h)
+        if kl is None:
+            if h == "weight_nom":
+                legacy_nom = i
+                continue
+            raise ValueError(f"{csv_path}: unrecognised weight column {h!r}")
+        points.setdefault(kl, i)  # duplicate kl points: keep the first (nominal comes first)
+    if legacy_nom is not None:
+        if 1.0 in points:
+            raise ValueError(f"{csv_path}: both weight_nom and weight_kl1 present; ambiguous nominal")
+        print(f"[data] {csv_path.name}: legacy header, treating weight_nom as kappa_lambda=1")
+        points = {1.0: legacy_nom, **points}
+
+    if len(points) < 3:
+        raise ValueError(
+            f"{csv_path}: need >= 3 distinct kappa_lambda weight columns for HH reweighting, found {sorted(points)}"
+        )
+
+    if all(k in points for k in _KL_BASIS):
+        use = list(_KL_BASIS)
+    else:
+        use = list(points)[:3]
+        print(f"[data] {csv_path.name}: building (kl=1, 0, 2) weights from kappa_lambda points {use}")
+    w_use = rows[:, [points[k] for k in use]]
+
+    def lagrange(targets: tuple[float, ...] | list[float]) -> np.ndarray:
+        # (len(targets), 3) matrix L with w(target) = sum_j w(use_j) * L[target, j]
+        mat = np.ones((len(targets), 3))
+        for t_idx, t in enumerate(targets):
+            for j in range(3):
+                for m in range(3):
+                    if m != j:
+                        mat[t_idx, j] *= (t - use[m]) / (use[j] - use[m])
+        return mat
+
+    weights = w_use @ lagrange(_KL_BASIS).T
+
+    extra = [k for k in points if k not in use]
+    if extra:
+        pred = w_use @ lagrange(extra).T
+        actual = rows[:, [points[k] for k in extra]]
+        rel = np.abs(pred.sum(axis=0) - actual.sum(axis=0)) / np.maximum(np.abs(actual.sum(axis=0)), 1e-300)
+        print(
+            f"[data] {csv_path.name}: quadratic-in-kappa_lambda check on extra points {extra}: "
+            f"relative yield mismatch {np.array2string(rel, precision=2)}"
+        )
+    return weights
 
 
 def parse_and_select_process(
@@ -290,12 +374,24 @@ def parse_and_select_process(
     max_jets: int = 12,
     lumi_pb_inv: float = 100_000.0,
 ) -> ProcessData:
-    """Load a Rivet CSV file, apply 2b+2tau mass selections, and normalize weights."""
+    """Load a Rivet CSV file, apply the exactly-2b+2tau tag-count selection (no mass cuts), and normalize weights.
+
+    Columns are selected by header name, never by position (see `_read_weight_columns`).
+    """
+    with open(csv_path) as fh:
+        header = [h.strip() for h in fh.readline().split(",")]
     data = np.loadtxt(csv_path, delimiter=",", skiprows=1, dtype=np.float64)
     if data.ndim == 1:
         data = data[None, :]
+    if data.shape[1] != len(header):
+        raise ValueError(f"{csv_path}: header has {len(header)} columns but rows have {data.shape[1]}")
 
-    evnum = data[:, 0].astype(np.int64)
+    col = {h: i for i, h in enumerate(header)}
+    missing = [c for c in _JET_COLUMNS if c not in col]
+    if missing:
+        raise ValueError(f"{csv_path}: missing required columns {missing} (header: {header})")
+
+    evnum = data[:, col["eventnumber"]].astype(np.int64)
     change = np.nonzero(np.diff(evnum) != 0)[0] + 1
     starts = np.concatenate(([0], change))
     ends = np.concatenate((change, [len(evnum)]))
@@ -317,8 +413,8 @@ def parse_and_select_process(
     counts = ends - starts
     max_full = int(counts.max())
 
-    jets_feat = data[:, 1:7]
-    weights_raw = data[starts, 7:]  # (n_csv_events, 1 or 3)
+    jets_feat = data[:, [col[c] for c in _JET_COLUMNS[1:]]]
+    weights_raw = _read_weight_columns(data[starts], header, csv_path)  # (n_csv_events, 1 or 3)
 
     full_jets = np.zeros((n_csv_events, max_full, 6), dtype=np.float64)
     full_mask = np.zeros((n_csv_events, max_full), dtype=bool)

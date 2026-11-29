@@ -86,7 +86,9 @@ def load_checkpoint(
     model.stage1_n_max = float(ckpt["stage1_n_max"])
     if bool(ckpt.get("uniform_base", False)):
         model.reset_flow_head(uniform_base=True)
-    model.load_state_dict(ckpt["model_state_dict"], strict=False)
+    missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+    if missing or unexpected:
+        print(f"[load_checkpoint][WARNING] {path}: missing keys={list(missing)}, unexpected keys={list(unexpected)}")
     return model, ckpt.get("extra", {})
 
 
@@ -584,6 +586,12 @@ def train_stage3(
     val_tbar = torch.from_numpy(agg_val["T_bar"]).float()
     val_counts = torch.from_numpy(agg_val["N"]).long()
 
+    if tcfg.stage3_on_the_fly and train_agg_sampler is None:
+        print(
+            "[Stage 3][WARNING] stage3_on_the_fly is enabled but no on-the-fly aggregate sampler is available "
+            "(e.g. --stage stage3 alone does not rebuild it from Stage 2 embeddings); training on the cached "
+            "agg_train only. Use --stage all to train with on-the-fly aggregates."
+        )
     use_on_the_fly = bool(tcfg.stage3_on_the_fly and train_agg_sampler is not None)
     n_train = int(train_theta.shape[0])
     steps_per_epoch = (

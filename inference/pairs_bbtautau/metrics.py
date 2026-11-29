@@ -105,8 +105,7 @@ def evaluate_stage3_model(
         # Evaluate log_prob of drawn samples for exact 2D HPD ACAUC
         cond = model.build_context(tb_b, n_b)
         cond_rep = cond.unsqueeze(1).expand(-1, num_samples, -1)
-        samples_std = model.standardize_theta(samples_b)
-        sample_logp_b = model.flow_head.log_prob(samples_std, cond_rep) - model.log_theta_std_sum
+        sample_logp_b = model.log_prob_theta(samples_b, cond_rep)
 
         all_nll.append(nll_b.cpu().numpy())
         all_samples.append(samples_b.cpu().numpy())

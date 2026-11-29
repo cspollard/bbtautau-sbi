@@ -4,9 +4,13 @@ if [[ -d "$1/Events/run_01_decayed_1" ]]
 then
   PREFIX=$1/Events/run_01_decayed_1
 fi
+# Usage: runPythiaRivet.sh <MG output dir> [nominal kappa_lambda, default 1]
+# HH samples (HH, HH-kl5, ...) carry MadGraph kappa_lambda reweighting weights;
+# the nominal kappa_lambda names the nominal weight column (weight_kl<value>).
 WEIGHTED="false"
+NOMINALKL="${2:-1}"
 
-if [[ "$1" == "HH-rw" ]]
+if [[ "$1" == HH* ]]
 then
   WEIGHTED="true"
 fi
@@ -19,7 +23,7 @@ fi
 
 cat <<EOF > $1.cmnd
 Rivet:fileName = $1.yoda
-Rivet:analyses = {tautaujets:csvname=$1.csv:weighted=${WEIGHTED}}
+Rivet:analyses = {tautaujets:csvname=$1.csv:weighted=${WEIGHTED}:nominalkl=${NOMINALKL}}
 Beams:frameType = 4
 Beams:LHEF = $PREFIX/unweighted_events.lhe
 EOF

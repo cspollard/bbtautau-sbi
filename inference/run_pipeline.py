@@ -263,7 +263,9 @@ def main() -> None:
     print(f"Nuisance mode: {cfg.nuisance.mode}" + (f" ({cfg.nuisance.log_sigmas})" if cfg.nuisance.mode != "stat_only" else ""))
     fig_dir = cfg.output_dir / "figs"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    plot_yields_vs_kl(processes, cfg.prior, fig_dir)
+    plot_yields_vs_kl(
+        processes, cfg.prior, fig_dir, hh_k_factor=cfg.data.hh_k_factor, lumi_pb_inv=cfg.data.lumi_pb_inv
+    )
 
     if args.stage == "prepare":
         return
@@ -301,10 +303,22 @@ def main() -> None:
         )
         print(f"Stage 1 finished in {time.time() - t_s1:.1f}s")
     else:
-        ckpt_to_load = ckpt_s3 if args.stage == "eval" and ckpt_s3.exists() else ckpt_s1
+        if args.stage == "eval":
+            if not ckpt_s3.exists():
+                raise FileNotFoundError(
+                    f"--stage eval requires a trained Stage 3 checkpoint, but {ckpt_s3} does not exist. "
+                    "Run --stage stage3 (or --stage all) first."
+                )
+            ckpt_to_load = ckpt_s3
+        else:
+            ckpt_to_load = ckpt_s1
         model, extra = load_checkpoint(ckpt_to_load, cfg, prior, device)
         if extra.get("stage") == 1:
             hist_s1 = extra.get("history")
+        elif args.stage == "eval":
+            hist_s3 = extra.get("history")
+            if ckpt_s1.exists():
+                hist_s1 = torch.load(ckpt_s1, map_location="cpu", weights_only=False).get("extra", {}).get("history")
 
     aggregates = None
     if args.stage in ("all", "stage2"):
@@ -328,6 +342,7 @@ def main() -> None:
             agg_train = aggregates["train"]
             agg_val = aggregates["val"]
 
+        train_agg_sampler = aggregates.get("_train_agg_sampler") if aggregates is not None else None
         t_s3 = time.time()
         hist_s3 = train_stage3(
             model=model,
@@ -337,15 +352,9 @@ def main() -> None:
             feature_stats=feature_stats,
             cfg=cfg,
             device=device,
-            train_agg_sampler=aggregates.get("_train_agg_sampler") if aggregates is not None else None,
+            train_agg_sampler=train_agg_sampler,
         )
         print(f"Stage 3 finished in {time.time() - t_s3:.1f}s")
-    elif args.stage == "eval":
-        model, extra = load_checkpoint(ckpt_s3, cfg, prior, device)
-        hist_s3 = extra.get("history")
-        if ckpt_s1.exists():
-            _, extra_s1 = load_checkpoint(ckpt_s1, cfg, prior, device)
-            hist_s1 = extra_s1.get("history")
 
     if args.stage in ("all", "eval"):
         if aggregates is None:
