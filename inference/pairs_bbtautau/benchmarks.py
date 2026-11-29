@@ -739,6 +739,7 @@ class BinnedClassifierNuisanceModel:
         nuisance_model: NuisanceModel,
         device: torch.device,
         n_bins: int = 20,
+        min_bkg_per_bin: float = 2.0,
         n_nuis_samples: int = 64,
         seed: int = 42,
         eps: float = 1e-6,
@@ -760,20 +761,6 @@ class BinnedClassifierNuisanceModel:
                 sig_pool.jet_features, sig_pool.jet_mask, sig_pool.evt_features, device=device
             )
         )
-        u_hi = float(np.quantile(sig_scores, 0.98)) if len(sig_scores) > 0 else 1.0
-        if u_hi <= 1e-12:
-            u_hi = max(float(sig_scores.max()), 1e-3) if len(sig_scores) > 0 else 1.0
-        edges = np.linspace(0.0, u_hi, n_bins + 1, dtype=np.float64)
-        edges[0] = -np.inf
-        edges[-1] = np.inf
-        self.bin_edges = np.unique(edges)
-        self.n_bins = len(self.bin_edges) - 1
-
-        rng = np.random.default_rng(seed)
-        psi_batch = nuisance_model.sample_prior(n_nuis_samples, rng)
-        has_shape = nuisance_model.has_shape_nuisances()
-
-        # Precompute nominal templates once if shape nuisances are inactive
         nom_bkg_scores = {
             b: self.transform_scores(
                 classifier.score_arrays(
@@ -785,6 +772,34 @@ class BinnedClassifierNuisanceModel:
             )
             for b in template_sampler.backgrounds
         }
+
+        u_hi = float(np.quantile(sig_scores, 0.98)) if len(sig_scores) > 0 else 1.0
+        if u_hi <= 1e-12:
+            u_hi = max(float(sig_scores.max()), 1e-3) if len(sig_scores) > 0 else 1.0
+        fine_edges = np.linspace(0.0, u_hi, max(n_bins * 4, 40) + 1, dtype=np.float64)
+        fine_edges[0] = -np.inf
+        fine_edges[-1] = np.inf
+        fine_bkg = sum(
+            np.histogram(nom_bkg_scores[b], bins=fine_edges, weights=split.processes[b].weights[:, 0])[0]
+            for b in template_sampler.backgrounds
+        )
+        # Merge from highest ln(1+s/b) bin downward so every bin has >= min_bkg_per_bin expected events
+        merged_edges = [np.inf]
+        acc_b = 0.0
+        for i in range(len(fine_bkg) - 1, 0, -1):
+            acc_b += float(fine_bkg[i])
+            if acc_b >= min_bkg_per_bin:
+                merged_edges.append(float(fine_edges[i]))
+                acc_b = 0.0
+        merged_edges.append(-np.inf)
+        self.bin_edges = np.unique(np.array(merged_edges[::-1], dtype=np.float64))
+        self.n_bins = len(self.bin_edges) - 1
+
+        rng = np.random.default_rng(seed)
+        psi_batch = nuisance_model.sample_prior(n_nuis_samples, rng)
+        has_shape = nuisance_model.has_shape_nuisances()
+
+        # Precompute nominal templates once if shape nuisances are inactive
         nom_bkg = {
             b: np.histogram(nom_bkg_scores[b], bins=self.bin_edges, weights=split.processes[b].weights[:, 0])[0]
             for b in template_sampler.backgrounds
