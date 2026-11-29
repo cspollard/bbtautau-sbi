@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from typing import Any
 
 import numpy as np
@@ -664,6 +665,8 @@ def train_nominal_classifier(
     batch_size: int = 512,
     lr: float = 5e-4,
     seed: int = 123,
+    patience: int = 15,
+    max_seconds: float | None = None,
 ) -> NominalClassifier:
     """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances."""
     train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
@@ -705,8 +708,11 @@ def train_nominal_classifier(
     val_batch = sample_50_50(val_sampler, 4096)
     best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs * batches_per_epoch, 1), eta_min=1e-5)
+    t_start = time.time()
+    no_improve = 0
 
-    for _ in range(epochs):
+    for ep in range(epochs):
         model.train()
         for _ in range(batches_per_epoch):
             jf, jm, ef, y = [t.to(device) for t in sample_50_50(train_sampler, batch_size)]
@@ -715,14 +721,22 @@ def train_nominal_classifier(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            sched.step()
 
         model.eval()
         with torch.no_grad():
             jf_v, jm_v, ef_v, y_v = [t.to(device) for t in val_batch]
             vloss = float(F.binary_cross_entropy_with_logits(model(jf_v, jm_v, ef_v), y_v).item())
-        if vloss < best_val:
+        if vloss < best_val - 1e-5:
             best_val = vloss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
+        if no_improve >= patience:
+            break
+        if max_seconds is not None and (time.time() - t_start) >= max_seconds:
+            break
 
     model.load_state_dict(best_state)
     return model
@@ -738,7 +752,7 @@ class BinnedClassifierNuisanceModel:
         feature_stats: FeatureStats,
         nuisance_model: NuisanceModel,
         device: torch.device,
-        n_bins: int = 20,
+        n_bins: int = 25,
         min_sb_per_bin: float = 0.5,
         n_nuis_samples: int = 64,
         seed: int = 42,
@@ -776,7 +790,7 @@ class BinnedClassifierNuisanceModel:
         u_hi = float(np.quantile(sig_scores, 0.98)) if len(sig_scores) > 0 else 1.0
         if u_hi <= 1e-12:
             u_hi = max(float(sig_scores.max()), 1e-3) if len(sig_scores) > 0 else 1.0
-        fine_edges = np.linspace(0.0, u_hi, max(n_bins * 4, 40) + 1, dtype=np.float64)
+        fine_edges = np.linspace(0.0, u_hi, max(int(n_bins), 2) + 1, dtype=np.float64)
         fine_edges[0] = -np.inf
         fine_edges[-1] = np.inf
         fine_sb = np.histogram(sig_scores, bins=fine_edges, weights=template_sampler.hh_weights[:, 0])[0] + sum(
