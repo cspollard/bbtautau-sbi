@@ -18,6 +18,24 @@ TODOs
   momenta may need a log/signed-log transform before whitening; `n_jets` beyond
   `max_jets` is currently passed via the invariants and would be lost; the
   JES/TES/JER shape nuisances act on (px, py, pz) directly, so they keep working
+- speed up Stage 3 on-the-fly sampling (`VectorizedAggregateSampler.sample_batch` in
+  `physics.py`). At production settings an epoch takes ~36 s, almost all of it spent
+  building aggregates. Each batch draws one Poisson count per pool event per set
+  (256 × ~6e5, ×2 with MC bootstrap), then does a 256 × 6e5 × 256 matmul, so the batch is
+  now chunked into 32-set pieces to avoid the macOS MPS "Impacting Interactivity" kill.
+  Options: (a) sparse sampling, i.e. draw each process's total count and then gather that
+  many events (~8× less work at N ≈ 7.7e4); (b) vectorise the per-set Python loop over
+  nuisance rate multipliers; (c) fewer on-the-fly batches per epoch, mixed with cached
+  sets. Time sampling against the training step first.
+- establish the κλ case for PAIRS. The per-event sufficient statistic for (μ, κλ) is
+  ~3-dimensional: p_s(x|κλ) = Σ_j c_j(κλ) f_j(x) over the κλ = 1, 0, 2 basis, so at small
+  s/b the set statistic is Σ_i f_j(x_i)/b(x_i) for each j. A nominal 1D classifier keeps only one
+  direction. (1) Linear-probe T̄ against all three sums Σ f_j/b, using the embeddings
+  already in `stage2_cache/`. (2) Compare against realistic baselines: the classifier score
+  binned in m_HH categories, and a κλ-parametrised classifier. (3) Report κλ intervals and
+  coverage at the SM, near the interference minimum (κλ ≈ 2.4) and on both sides of the
+  yield degeneracy. κλ marginal coverage is currently the weak spot (ACAUC 0.048 against
+  0.017 for μ in `outputs/prod_s23`).
 - [x] faster data loading (selected events cached to `cache/*.npz` in `data.py`)
 - tau- and b-tagging
 - fake taus and b-jets

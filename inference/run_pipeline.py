@@ -10,9 +10,11 @@ Pipeline (``--stage`` picks exactly one step, or ``all`` = stage1 -> stage2 -> s
            dataset aggregates (T_bar, N, theta). Needs stage1_best.pt; writes stage2_cache/.
   stage3   Fine-tune the flow head on the aggregates. Needs stage1_best.pt and the cached
            stage2_cache/agg_{train,val}.pt (so stage2 must have run). Trains on the cached
-           agg_train.pt sets only; on-the-fly sampling from train_s3 needs ``--stage all``.
+           agg_train.pt sets only; on-the-fly sampling from train_s3 needs ``--stage all``
+           or ``--stage from_stage2``.
   eval     Metrics + plots. Needs checkpoints/stage3_best.pt and stage2_cache/agg_test.pt.
-           There is no combined "stage2+stage3+eval" option: run them in turn.
+  from_stage2  stage2 -> stage3 -> eval in one process from an existing stage1_best.pt
+           (Stage 3 uses on-the-fly aggregates, exactly as in ``all``).
 
 Inputs: ``HH.csv top.csv DYbb.csv ZH.csv higgs.csv`` (+ ``<name>.csv.meta`` holding ``n_gen=``)
 in ``--data-dir`` (default: ``inference/``), produced by ``rivet/``. Selected events are cached
@@ -100,9 +102,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
         "--stage",
-        choices=["all", "prepare", "stage1", "stage2", "stage3", "eval"],
+        choices=["all", "prepare", "stage1", "stage2", "stage3", "eval", "from_stage2"],
         default="all",
-        help="Pipeline stage(s) to execute.",
+        help="Pipeline stage(s) to execute. 'from_stage2' reuses checkpoints/stage1_best.pt and runs Stage 2, Stage 3 (with on-the-fly aggregates, as in 'all') and eval in one process.",
     )
     p.add_argument("--data-dir", type=Path, default=DEFAULT_INFERENCE_DIR, help="Directory with <process>.csv and .csv.meta files.")
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "cache", help="Directory for the selected-event .npz cache.")
@@ -383,7 +385,7 @@ def main() -> None:
                 hist_s1 = torch.load(ckpt_s1, map_location="cpu", weights_only=False).get("extra", {}).get("history")
 
     aggregates = None
-    if args.stage in ("all", "stage2"):
+    if args.stage in ("all", "stage2", "from_stage2"):
         t_s2 = time.time()
         aggregates = run_stage2(
             model=model,
@@ -396,7 +398,7 @@ def main() -> None:
         )
         print(f"Stage 2 finished in {time.time() - t_s2:.1f}s")
 
-    if args.stage in ("all", "stage3"):
+    if args.stage in ("all", "stage3", "from_stage2"):
         if aggregates is None:
             agg_train = torch.load(cache_dir / "agg_train.pt", map_location="cpu", weights_only=False)
             agg_val = torch.load(cache_dir / "agg_val.pt", map_location="cpu", weights_only=False)
@@ -418,7 +420,7 @@ def main() -> None:
         )
         print(f"Stage 3 finished in {time.time() - t_s3:.1f}s")
 
-    if args.stage in ("all", "eval"):
+    if args.stage in ("all", "eval", "from_stage2"):
         if aggregates is None:
             agg_test = torch.load(cache_dir / "agg_test.pt", map_location="cpu", weights_only=False)
             bench_path = cache_dir / "agg_benchmarks.pt"

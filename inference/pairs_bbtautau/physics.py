@@ -892,12 +892,30 @@ class VectorizedAggregateSampler:
         k_i ~ Poisson(w_i(theta, psi)) times (with ``mc_bootstrap`` the rates are first multiplied by
         independent Poisson(1) draws to propagate MC statistics). T_bar is the mean embedding of
         the drawn events, N the total count and N_hh the signal count. Shapes: (B, 2), (B, l), (B,), (B,).
+
+        Batches larger than ``self.max_chunk`` sets are processed in chunks with a device sync in
+        between: one (B x n_events) Poisson draw + matmul for B=256 and ~3e5-event pools is long
+        enough that macOS kills it on MPS ("Impacting Interactivity").
         """
         if fixed_thetas is not None:
             thetas_np = np.asarray(fixed_thetas, dtype=np.float32)
             batch_size = int(thetas_np.shape[0])
         else:
             thetas_np = prior.sample(batch_size, rng).astype(np.float32)
+
+        max_chunk = int(getattr(self, "max_chunk", 32))
+        if batch_size > max_chunk:
+            parts = []
+            for start in range(0, batch_size, max_chunk):
+                parts.append(
+                    self.sample_batch(
+                        max_chunk, prior, rng, mc_bootstrap=mc_bootstrap,
+                        fixed_thetas=thetas_np[start : start + max_chunk],
+                    )
+                )
+                if torch.device(self.device).type == "mps":
+                    torch.mps.synchronize()
+            return tuple(torch.cat([part[i] for part in parts], dim=0) for i in range(4))
 
         psi_sample = self.ps.nuisance_model.sample_prior(batch_size, rng)
         theta_t = torch.from_numpy(thetas_np).to(self.device)
