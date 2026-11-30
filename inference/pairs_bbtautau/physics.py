@@ -25,6 +25,7 @@ Event arrays live in ``data.SplitDataset``; all weights are in expected events a
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -120,6 +121,51 @@ class UniformPrior2D:
     def in_bounds(self, theta: np.ndarray) -> np.ndarray:
         """Boolean mask, True where theta (..., 2) lies inside the prior box."""
         return np.all((theta >= self.low) & (theta <= self.high), axis=-1)
+
+
+class TiltedMuPrior(UniformPrior2D):
+    """Stage 3 training prior with extra mass at low mu_HH; kappa_lambda stays uniform.
+
+    pi_train(mu) = (1 - f) / R + f * Exp(mu - mu_min; tau) truncated to [mu_min, mu_max], R = mu_max - mu_min.
+    Training q(theta | x) under pi_train and multiplying by pi_target / pi_train (see
+    ``mu_tilt_log_weight``) recovers the posterior under the uniform target prior, because
+    the likelihood does not depend on the prior. The weight is bounded by 1 / (1 - f).
+    Box, moments and ``prior_nll`` are those of the uniform target prior.
+    """
+
+    def __init__(self, cfg: PriorConfig, frac: float, scale: float) -> None:
+        super().__init__(cfg)
+        if not (0.0 < frac < 1.0) or scale <= 0.0:
+            raise ValueError(f"TiltedMuPrior needs 0 < frac < 1 and scale > 0, got {frac}, {scale}")
+        self.frac = float(frac)
+        self.scale = float(scale)
+
+    def sample(
+        self,
+        n: int,
+        rng: np.random.Generator,
+        mu_max_override: float | None = None,
+    ) -> np.ndarray:
+        if mu_max_override is not None:
+            raise ValueError("TiltedMuPrior does not support mu_max_override")
+        theta = super().sample(n, rng).astype(np.float64)
+        lo, R = self.low[0], self.ranges[0]
+        tilt = rng.uniform(size=n) < self.frac
+        # inverse CDF of the exponential truncated to [0, R]
+        u = rng.uniform(size=int(tilt.sum()))
+        theta[tilt, 0] = lo - self.scale * np.log1p(-u * (1.0 - np.exp(-R / self.scale)))
+        return theta.astype(np.float32)
+
+
+def mu_tilt_log_weight(mu, mu_min: float, mu_max: float, frac: float, scale: float):
+    """log pi_target(mu) - log pi_train(mu) for ``TiltedMuPrior`` (numpy array or torch tensor)."""
+    R = mu_max - mu_min
+    norm = scale * (1.0 - math.exp(-R / scale))
+    if isinstance(mu, torch.Tensor):
+        pi_tr = (1.0 - frac) / R + frac * torch.exp(-(mu - mu_min) / scale) / norm
+        return -math.log(R) - torch.log(pi_tr)
+    pi_tr = (1.0 - frac) / R + frac * np.exp(-(np.asarray(mu, dtype=np.float64) - mu_min) / scale) / norm
+    return -math.log(R) - np.log(pi_tr)
 
 
 @dataclass

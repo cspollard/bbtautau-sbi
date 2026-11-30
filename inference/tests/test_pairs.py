@@ -18,7 +18,14 @@ from pairs_bbtautau.metrics import (
     evaluate_stage3_model,
 )
 from pairs_bbtautau.models import ConditionalSplineFlow2D, PairsModel, _rational_quadratic_spline
-from pairs_bbtautau.physics import ProcessSampler, UniformPrior2D, VectorizedAggregateSampler, compute_hh_weights
+from pairs_bbtautau.physics import (
+    ProcessSampler,
+    TiltedMuPrior,
+    UniformPrior2D,
+    VectorizedAggregateSampler,
+    compute_hh_weights,
+    mu_tilt_log_weight,
+)
 from pairs_bbtautau.stages import load_checkpoint, run_stage2, save_checkpoint, train_stage1, train_stage3
 
 
@@ -413,7 +420,8 @@ def test_vectorised_rate_multipliers_match_per_set_loop():
     assert np.array_equal(stat.rate_multipliers("top", stat.sample_prior(5, rng), 5), np.ones(5))
 
 
-def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path):
+@pytest.mark.parametrize("mu_tilt_frac", [0.0, 0.5])
+def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path, mu_tilt_frac: float):
     # Synthetic miniature 2-process dataset to test Stage 1 -> Stage 2 -> Stage 3 -> Eval
     rng = np.random.default_rng(99)
 
@@ -479,6 +487,7 @@ def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path):
             stage2_n_test_sets=40,
             stage3_epochs=3,
             stage3_batch_size=32,
+            stage3_mu_tilt_frac=mu_tilt_frac,
             eval_num_samples=50,
             eval_acauc_levels=25,
         ),
@@ -505,6 +514,7 @@ def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path):
 
     h3 = train_stage3(model, aggs["train"], aggs["val"], prior, stats, cfg, device)
     assert len(h3["val_nll"]) == 3 and np.isfinite(h3["val_nll"]).all()
+    assert model.is_mu_tilted == (mu_tilt_frac > 0.0)
 
     res = evaluate_stage3_model(
         model, prior, aggs["test"], device=device, num_samples=50, num_acauc_levels=25
@@ -1031,3 +1041,82 @@ def test_z0_empirical_calibration_and_upper_limits() -> None:
     assert np.all((p0_sig > 0.0) & (p0_sig < 1.0))
     assert 1.6 < float(np.median(z0_cal_sig)) < 2.0
 
+
+
+def test_tilted_mu_prior_density_and_weights() -> None:
+    pcfg = PriorConfig(mu_min=0.0, mu_max=10.0, kl_min=-5.0, kl_max=10.0)
+    tp = TiltedMuPrior(pcfg, frac=0.5, scale=1.5)
+    th = tp.sample(400_000, np.random.default_rng(0))
+    assert th.shape == (400_000, 2) and tp.in_bounds(th).all()
+    # mu histogram matches the exact bin integrals of pi_train (pulls), and pi_train = pi_target / exp(log_w)
+    edges = np.linspace(0.0, 10.0, 11)
+    counts, _ = np.histogram(th[:, 0].astype(np.float64), bins=edges)
+    cdf = 0.5 * edges / 10.0 + 0.5 * (1.0 - np.exp(-edges / 1.5)) / (1.0 - np.exp(-10.0 / 1.5))
+    expected = len(th) * np.diff(cdf)
+    assert np.all(np.abs(counts - expected) / np.sqrt(expected) < 5.0)
+    x = np.linspace(0.0, 10.0, 7)
+    pi_tr = 0.5 / 10.0 + 0.5 * np.exp(-x / 1.5) / (1.5 * (1.0 - np.exp(-10.0 / 1.5)))
+    assert np.allclose(np.exp(mu_tilt_log_weight(x, 0.0, 10.0, 0.5, 1.5)), 0.1 / pi_tr)
+    # kappa_lambda untouched; importance weights pi_target / pi_train average to 1 and recover uniform mu
+    assert abs(th[:, 1].mean() - 2.5) < 0.03
+    w = np.exp(mu_tilt_log_weight(th[:, 0], 0.0, 10.0, 0.5, 1.5))
+    assert abs(w.mean() - 1.0) < 0.01 and w.max() <= 1.0 / (1.0 - 0.5) + 1e-9
+    hw, _ = np.histogram(th[:, 0].astype(np.float64), bins=edges, weights=w, density=True)
+    assert np.allclose(hw, 0.1, rtol=0.03)
+    # torch and numpy branches agree
+    mu_t = torch.linspace(0.0, 10.0, 11)
+    assert np.allclose(mu_tilt_log_weight(mu_t, 0.0, 10.0, 0.5, 1.5).numpy(), mu_tilt_log_weight(mu_t.numpy(), 0.0, 10.0, 0.5, 1.5), atol=1e-6)
+
+
+def test_mu_tilted_model_logprob_sampling_and_checkpoint(tmp_path: Path) -> None:
+    mcfg = ModelConfig(embed_dim=8, flow_num_transforms=2, flow_hidden_dim=16, flow_num_bins=6, context_hidden_dim=16)
+    pcfg = PriorConfig(mu_min=0.0, mu_max=10.0, kl_min=-5.0, kl_max=10.0)
+    prior = UniformPrior2D(pcfg)
+    torch.manual_seed(0)
+    model = PairsModel(11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), mcfg)
+    model.eval()
+    tb = torch.randn(2, 8)
+    cnt = torch.tensor([50, 200], dtype=torch.long)
+    th = torch.tensor([[0.0, 1.0], [1.0, 1.0], [5.0, -2.0]])
+    with torch.no_grad():
+        ctx = model.build_context(tb[:1], cnt[:1]).expand(3, -1)
+        # untilted: target == flow, log Z == 0, NLL unchanged
+        assert not model.is_mu_tilted
+        assert torch.equal(model.log_prob_theta(th, ctx), model.log_prob_theta_train(th, ctx))
+        _, lz0 = model.sample_from_aggregates(tb, cnt, num_samples=5, return_log_z=True)
+        assert torch.all(lz0 == 0)
+        lp_train = model.log_prob_theta_train(th, ctx)
+
+        model.set_mu_tilt(0.5, 1.5, 0.0, 10.0)
+        assert model.is_mu_tilted
+        diff = model.log_prob_theta(th, ctx) - model.log_prob_theta_train(th, ctx)
+        ref = torch.from_numpy(mu_tilt_log_weight(th[:, 0].numpy(), 0.0, 10.0, 0.5, 1.5)).float()
+        assert torch.allclose(diff, ref, atol=1e-5)
+        assert torch.allclose(model.log_prob_theta_train(th, ctx), lp_train)  # training objective untouched
+        assert torch.allclose(model.nll_from_aggregates(th, tb[:1].expand(3, -1), cnt[:1].expand(3)), -lp_train, atol=1e-5)
+
+        # SIR samples follow the normalised target density exp(log_prob_theta - log Z): compare mu means
+        torch.manual_seed(1)
+        s, lz = model.sample_from_aggregates(tb[:1], cnt[:1], num_samples=20_000, return_log_z=True)
+        mu_g = torch.linspace(-15.0, 25.0, 801)
+        kl_g = torch.linspace(-25.0, 30.0, 221)
+        mm, kk = torch.meshgrid(mu_g, kl_g, indexing="ij")
+        grid = torch.stack([mm.reshape(-1), kk.reshape(-1)], dim=-1)
+        c = model.build_context(tb[:1], cnt[:1]).expand(len(grid), -1)
+        p = torch.exp(model.log_prob_theta(grid, c) - lz[0]).reshape(801, 221)
+        d = float((mu_g[1] - mu_g[0]) * (kl_g[1] - kl_g[0]))
+        assert abs(float(p.sum()) * d - 1.0) < 0.05  # log Z normalises the corrected density
+        mu_mean_grid = float((p.sum(1) * mu_g).sum() / p.sum())
+        assert abs(float(s[0, :, 0].mean()) - mu_mean_grid) < 0.1
+
+    # tilt survives a checkpoint round trip; pre-tilt checkpoints load as untilted
+    cfg = PairsConfig(model=mcfg, prior=pcfg)
+    fstats = FeatureStats(np.zeros(11, np.float32), np.ones(11, np.float32), np.zeros(16, np.float32), np.ones(16, np.float32))
+    save_checkpoint(tmp_path / "t.pt", model, cfg, fstats)
+    loaded, _ = load_checkpoint(tmp_path / "t.pt", cfg, prior, torch.device("cpu"))
+    assert loaded.is_mu_tilted and torch.allclose(loaded.mu_tilt, torch.tensor([0.5, 1.5]))
+    ck = torch.load(tmp_path / "t.pt", weights_only=False)
+    del ck["model_state_dict"]["mu_tilt"]
+    torch.save(ck, tmp_path / "old.pt")
+    old, _ = load_checkpoint(tmp_path / "old.pt", cfg, prior, torch.device("cpu"))
+    assert not old.is_mu_tilted

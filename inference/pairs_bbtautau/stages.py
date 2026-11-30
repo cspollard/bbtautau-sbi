@@ -35,6 +35,7 @@ from .physics import (
     NuisanceModel,
     ProcessSampler,
     StatOnlyNuisanceModel,
+    TiltedMuPrior,
     UniformPrior2D,
     VectorizedAggregateSampler,
     apply_shape_nuisance_to_raw_jets,
@@ -113,6 +114,7 @@ def load_checkpoint(
     if bool(ckpt.get("uniform_base", False)):
         model.reset_flow_head(uniform_base=True)
     missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+    missing = [k for k in missing if k != "mu_tilt"]  # pre-tilt checkpoints: untilted default is correct
     if missing or unexpected:
         print(f"[load_checkpoint][WARNING] {path}: missing keys={list(missing)}, unexpected keys={list(unexpected)}")
     return model, ckpt.get("extra", {})
@@ -561,16 +563,19 @@ def _eval_stage3_val(
     device: torch.device,
     batch_size: int = 512,
 ) -> float:
+    """Mean flow NLL on the val sets; with a training-prior tilt the sets (drawn from the target prior)
+    are importance-weighted by pi_train / pi_target so that this estimates the training objective."""
     model.eval()
     total_nll = 0.0
-    n_total = int(val_theta.shape[0])
-    for start in range(0, n_total, batch_size):
-        end = min(start + batch_size, n_total)
-        th = val_theta[start:end].to(device)
-        tb = val_tbar[start:end].to(device)
-        nc = val_counts[start:end].to(device)
-        total_nll += float(model.nll_from_aggregates(th, tb, nc).sum().item())
-    return total_nll / float(n_total)
+    total_w = 0.0
+    for start in range(0, int(val_theta.shape[0]), batch_size):
+        th = val_theta[start : start + batch_size].to(device)
+        tb = val_tbar[start : start + batch_size].to(device)
+        nc = val_counts[start : start + batch_size].to(device)
+        w = torch.exp(-model.log_mu_tilt_weight(th))
+        total_nll += float((w * model.nll_from_aggregates(th, tb, nc)).sum().item())
+        total_w += float(w.sum().item())
+    return total_nll / total_w
 
 
 def train_stage3(
@@ -627,6 +632,18 @@ def train_stage3(
             torch.tensor(prior.std, dtype=torch.float32),
             logit_mu=False,
         )
+
+    # Training prior: the target prior, or one tilted towards low mu_HH (divided back out at inference).
+    if tcfg.stage3_mu_tilt_frac > 0.0:
+        train_prior: UniformPrior2D = TiltedMuPrior(prior.cfg, tcfg.stage3_mu_tilt_frac, tcfg.stage3_mu_tilt_scale)
+        model.set_mu_tilt(tcfg.stage3_mu_tilt_frac, tcfg.stage3_mu_tilt_scale, prior.low[0], prior.high[0])
+        print(
+            f"[Stage 3] mu-tilted training prior: frac={tcfg.stage3_mu_tilt_frac}, "
+            f"scale={tcfg.stage3_mu_tilt_scale} (corrected to the uniform target prior at inference)"
+        )
+    else:
+        train_prior = prior
+        model.set_mu_tilt(0.0, tcfg.stage3_mu_tilt_scale, prior.low[0], prior.high[0])
 
     tbar_train_np = agg_train["T_bar"]
     tbar_mean = torch.from_numpy(tbar_train_np.mean(axis=0)).float()
@@ -685,7 +702,7 @@ def train_stage3(
             for _ in range(steps_per_epoch):
                 th, tb, nc, _ = train_agg_sampler.sample_batch(
                     tcfg.stage3_batch_size,
-                    prior,
+                    train_prior,
                     rng,
                     mc_bootstrap=tcfg.stage2_mc_bootstrap,
                 )
@@ -707,7 +724,9 @@ def train_stage3(
                 nc = train_counts[idx].to(device)
 
                 optimizer.zero_grad(set_to_none=True)
-                loss = model.nll_from_aggregates(th, tb, nc).mean()
+                # cached sets follow the target prior: reweight by pi_train / pi_target (1 when untilted)
+                w = torch.exp(-model.log_mu_tilt_weight(th))
+                loss = (w * model.nll_from_aggregates(th, tb, nc)).sum() / w.sum()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.flow_head.parameters(), max_norm=tcfg.stage3_grad_clip)
                 optimizer.step()

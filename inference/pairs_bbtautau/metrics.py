@@ -124,14 +124,16 @@ def evaluate_stage3_model(
         tb_b = t_bars[start:end].to(device)
         n_b = counts[start:end].to(device)
 
-        logp_true = model.log_prob_from_aggregates(th_b, tb_b, n_b)
+        # log_prob_* is the target posterior up to a per-set constant when the head was trained under a
+        # tilted prior; log_z (0 otherwise) normalises it.
+        samples_b, log_z = model.sample_from_aggregates(tb_b, n_b, num_samples=num_samples, return_log_z=True)
+        logp_true = model.log_prob_from_aggregates(th_b, tb_b, n_b) - log_z
         nll_b = -logp_true
-        samples_b = model.sample_from_aggregates(tb_b, n_b, num_samples=num_samples)
 
         # Evaluate log_prob of drawn samples for exact 2D HPD ACAUC
         cond = model.build_context(tb_b, n_b)
         cond_rep = cond.unsqueeze(1).expand(-1, num_samples, -1)
-        sample_logp_b = model.log_prob_theta(samples_b, cond_rep)
+        sample_logp_b = model.log_prob_theta(samples_b, cond_rep) - log_z[:, None]
 
         all_nll.append(nll_b.cpu().numpy())
         all_samples.append(samples_b.cpu().numpy())

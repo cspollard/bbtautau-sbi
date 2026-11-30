@@ -125,6 +125,8 @@ class TrainConfig:
     ``stage3_batches_per_epoch`` fresh aggregate batches per epoch when the Stage 2 sampler is
     available (same process as Stage 2), else the cached ``agg_train`` sets are used.
     ``stage3_uniform_base`` / ``stage3_logit_mu`` select the bounded-support flow variants.
+    ``stage3_mu_tilt_frac`` > 0 trains Stage 3 under ``TiltedMuPrior`` (more sets at low mu_HH, where
+    discovery is decided); the model stores the tilt and corrects to the uniform target prior.
     """
 
     seed: int = 123
@@ -168,6 +170,10 @@ class TrainConfig:
     stage3_reinit_head: bool = True
     stage3_logit_mu: bool = False
     stage3_uniform_base: bool = False
+    # Stage 3 training prior tilted towards low mu_HH (0 = off): mixture of uniform and an exponential
+    # of scale stage3_mu_tilt_scale with weight stage3_mu_tilt_frac; divided back out at inference.
+    stage3_mu_tilt_frac: float = 0.0
+    stage3_mu_tilt_scale: float = 1.5
 
     # Evaluation
     eval_num_samples: int = 1000

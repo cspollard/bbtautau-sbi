@@ -27,6 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
+from .physics import mu_tilt_log_weight
 
 
 class ResidualMLPBlock(nn.Module):
@@ -448,6 +449,8 @@ class PairsModel(nn.Module):
         self.register_buffer("logn_std", torch.ones(1, dtype=torch.float32))
         self.register_buffer("logit_mu_enabled", torch.tensor(False, dtype=torch.bool))
         self.register_buffer("mu_bounds", torch.tensor([0.0, 10.0], dtype=torch.float32))
+        # Stage 3 training-prior tilt (frac, scale); frac = 0 means the head was trained under the target prior.
+        self.register_buffer("mu_tilt", torch.tensor([0.0, 1.5], dtype=torch.float32))
         self.n_encoding_mode: str = "linear"
         self.stage1_n_max: float = 2.0
 
@@ -575,11 +578,40 @@ class PairsModel(nn.Module):
         ctx = self.build_context(t_bar, counts)
         return self.log_prob_theta(theta_phys, ctx)
 
+    def set_mu_tilt(self, frac: float, scale: float, mu_min: float, mu_max: float) -> None:
+        """Record the Stage 3 training-prior tilt (``TiltedMuPrior``) and the target mu range."""
+        self.mu_tilt.copy_(torch.tensor([float(frac), float(scale)]))
+        self.mu_bounds.copy_(torch.tensor([float(mu_min), float(mu_max)]))
+
+    @property
+    def is_mu_tilted(self) -> bool:
+        return float(self.mu_tilt[0].item()) > 0.0
+
+    def log_mu_tilt_weight(self, theta_phys: torch.Tensor) -> torch.Tensor:
+        """log pi_target(theta) - log pi_train(theta), shape theta_phys.shape[:-1] (zero when untilted)."""
+        mu = theta_phys[..., 0]
+        if not self.is_mu_tilted:
+            return torch.zeros_like(mu)
+        lo, hi = float(self.mu_bounds[0].item()), float(self.mu_bounds[1].item())
+        return mu_tilt_log_weight(mu, lo, hi, float(self.mu_tilt[0].item()), float(self.mu_tilt[1].item()))
+
     def log_prob_theta(self, theta_phys: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
-        """log q(theta | ctx) in physical units (all Jacobians included).
+        """log posterior under the target prior, in physical units (all Jacobians included).
+
+        Exact when the head was trained under the target prior. With a training-prior tilt this is
+        log q_train + log(pi_target / pi_train), i.e. the target posterior up to a per-context constant
+        (fine for ratios, q0, HPD ranks and grid-normalised quantities; ``sample_from_aggregates``
+        with ``return_log_z=True`` gives the constant).
 
         theta_phys: (..., 2); ctx broadcastable to theta_phys.shape[:-1] + (ctx_dim,).
         """
+        lp = self.log_prob_theta_train(theta_phys, ctx)
+        if self.is_mu_tilted:
+            lp = lp + self.log_mu_tilt_weight(theta_phys)
+        return lp
+
+    def log_prob_theta_train(self, theta_phys: torch.Tensor, ctx: torch.Tensor) -> torch.Tensor:
+        """log q(theta | ctx) of the flow itself (the posterior under the training prior)."""
         theta_std = self.standardize_theta(theta_phys)
         logp_std = self.flow_head.log_prob(theta_std, ctx)
         if bool(self.logit_mu_enabled.item()):
@@ -595,8 +627,8 @@ class PairsModel(nn.Module):
         t_bar: torch.Tensor,
         counts: torch.Tensor,
     ) -> torch.Tensor:
-        """Per-set negative log-density in physical units, shape (B,)."""
-        return -self.log_prob_from_aggregates(theta_phys, t_bar, counts)
+        """Per-set negative log-density of the flow (training objective) in physical units, shape (B,)."""
+        return -self.log_prob_theta_train(theta_phys, self.build_context(t_bar, counts))
 
     def nll_from_sets(
         self,
@@ -616,8 +648,28 @@ class PairsModel(nn.Module):
         t_bar: torch.Tensor,
         counts: torch.Tensor,
         num_samples: int,
-    ) -> torch.Tensor:
-        """Draw posterior samples in physical units, shape (B, num_samples, 2)."""
+        return_log_z: bool = False,
+        oversample: int = 4,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Draw target-posterior samples in physical units, shape (B, num_samples, 2).
+
+        With a training-prior tilt, draws ``oversample * num_samples`` flow samples per set and
+        resamples them with weights pi_target / pi_train (bounded by 1 / (1 - frac)). With
+        ``return_log_z`` also returns log Z (B,), the log mean weight, so that
+        ``log_prob_theta - log Z`` is the normalised target log-density (0 when untilted).
+        """
         ctx = self.build_context(t_bar, counts)
-        samples_std = self.flow_head.sample(num_samples=num_samples, cond=ctx)
-        return self.unstandardize_theta(samples_std)
+        if not self.is_mu_tilted:
+            samples = self.unstandardize_theta(self.flow_head.sample(num_samples=num_samples, cond=ctx))
+            if return_log_z:
+                return samples, torch.zeros(samples.shape[0], device=samples.device)
+            return samples
+        n_raw = oversample * num_samples
+        raw = self.unstandardize_theta(self.flow_head.sample(num_samples=n_raw, cond=ctx))  # (B, n_raw, 2)
+        logw = self.log_mu_tilt_weight(raw)
+        log_z = torch.logsumexp(logw, dim=1) - math.log(n_raw)
+        idx = torch.multinomial(torch.softmax(logw, dim=1), num_samples, replacement=True)
+        samples = torch.gather(raw, 1, idx.unsqueeze(-1).expand(-1, -1, 2))
+        if return_log_z:
+            return samples, log_z
+        return samples

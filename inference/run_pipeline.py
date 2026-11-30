@@ -180,6 +180,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--stage3-epochs", type=int, default=80, help="Stage 3 maximum epochs.")
     p.add_argument("--stage3-batch-size", type=int, default=256, help="Stage 3 datasets per batch.")
     p.add_argument("--stage3-lr", type=float, default=4e-4, help="Stage 3 peak learning rate.")
+    p.add_argument(
+        "--stage3-mu-tilt-frac",
+        type=float,
+        default=0.0,
+        help="Train Stage 3 under a prior tilted towards low mu_HH: weight of the exponential component "
+        "(0 = uniform target prior). The tilt is divided back out at inference, so posteriors, q0 and limits "
+        "refer to the uniform target prior.",
+    )
+    p.add_argument("--stage3-mu-tilt-scale", type=float, default=1.5, help="Scale of the low-mu_HH exponential tilt.")
     p.add_argument("--stage3-patience", type=int, default=15, help="Stage 3 early-stopping patience (epochs).")
     p.add_argument(
         "--no-stage3-reinit-head",
@@ -265,6 +274,8 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage3_reinit_head=not args.no_stage3_reinit_head,
             stage3_logit_mu=args.stage3_logit_mu,
             stage3_uniform_base=args.stage3_uniform_base,
+            stage3_mu_tilt_frac=args.stage3_mu_tilt_frac,
+            stage3_mu_tilt_scale=args.stage3_mu_tilt_scale,
             eval_num_samples=args.eval_samples,
         ),
         nuisance=NuisanceConfig(
