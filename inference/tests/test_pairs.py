@@ -863,6 +863,7 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
         model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"), importance_sampler=custom
     )
     assert len(hist["val_nll"]) == 2 and all(np.isfinite(hist["val_nll"]))
+    assert (tmp_path / "checkpoints" / "stage1_last.pt").exists()
 
     # Built-in NominalClassifierImportanceSampler via stage1_clf_is=True and stage1_n2_frac=0.8
     cfg.train.stage1_clf_is = True

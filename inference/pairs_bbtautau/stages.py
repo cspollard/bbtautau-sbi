@@ -2,7 +2,8 @@
 
 * ``train_stage1``: jointly train the per-event embedder t_omega and the flow head on tiny sets
   (N in {1, M}, mean-pooled), optionally with importance weights / per-event importance sampling.
-  Writes ``<output_dir>/checkpoints/stage1_best.pt`` (best validation NLL, early stopping).
+  Writes ``<output_dir>/checkpoints/stage1_best.pt`` (best validation NLL, early stopping) and
+  ``stage1_last.pt`` (final epoch).
 * ``run_stage2``: freeze t_omega, embed every MC event once and cache Poisson-drawn dataset
   aggregates (theta, T_bar, N, N_hh) for train (from ``train_s3``), val and test, plus a few fixed
   benchmark points. Writes ``<output_dir>/stage2_cache/``.
@@ -373,6 +374,14 @@ def train_stage1(
                 )
                 break
 
+    # Final-epoch weights too, for comparing the embedding at the end of training with the best-val one.
+    save_checkpoint(
+        ckpt_path.with_name("stage1_last.pt"),
+        model,
+        cfg,
+        feature_stats,
+        extra={"stage": 1, "last_epoch": epoch, "best_epoch": best_epoch, "best_val_nll": best_val_nll, "history": history},
+    )
     best_model, _ = load_checkpoint(ckpt_path, cfg, prior_s1, device)
     model.load_state_dict(best_model.state_dict())
     return history
