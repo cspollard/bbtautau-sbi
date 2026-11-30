@@ -61,7 +61,11 @@ So the estimators give an unbinned likelihood in (μ, κλ, ψ) as well as binne
 2. **Ratio closure.** In bins of the predicted ln s/b, compare the HH MC yield N with the
    background MC reweighted by the prediction, P = Σ_bkg w ŝ/b̂. A calibrated estimator has
    N/P = 1 in every bin. This is checked for the SM, for κλ ∈ {−3, 0, 2, 2.4, 5, 8}, and in
-   quantile bins of the predicted ratio for each of the seven classes.
+   quantile bins of the predicted ratio for each of the seven classes. Bins are merged from the top
+   down until the background prediction P has a relative MC error √Σ(w r̂)² / Σ w r̂ ≤ 20%
+   (`--closure-max-bkg-rel-err`), so no bin's N/P rests on a handful of background events.
+   The binned classifier fit uses the same requirement on its nominal background template
+   (`BinnedClassifierNuisanceModel(max_bkg_mc_rel_err=0.2)`, `--max-bkg-mc-rel-err` in the scripts).
 3. **Spectrum closure.** HH m_bbtt and m_bb spectra against the background reweighted by ŝ/b̂.
 4. **Sum rules.** Σ_bkg w ŝ/b̂ = S(κλ), and Σ_bkg w Y_c f̂_c/b̂ = Y_c for each class.
 5. **Ensemble spread** of ln s/b, with each member put through the same calibration, as a function

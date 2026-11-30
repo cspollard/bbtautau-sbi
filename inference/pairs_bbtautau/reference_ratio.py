@@ -605,6 +605,34 @@ class ReferenceScorer:
 # ----------------------------------------------------------------------------------------------------
 
 
+def merge_edges_for_mc_stat(
+    v_den: np.ndarray, w_den_r: np.ndarray, edges: np.ndarray, max_rel_err: float | None = 0.2
+) -> np.ndarray:
+    """Merge adjacent bins of ``edges`` so every bin's reweighted-denominator prediction P is supported by MC.
+
+    Bins are merged from the top down until sqrt(sum (w r)^2) <= max_rel_err * sum (w r) in each; a
+    left-over unsupported group at the bottom joins the lowest closed bin. ``None`` returns ``edges``.
+    """
+    edges = np.asarray(edges, dtype=np.float64)
+    if max_rel_err is None:
+        return edges
+    p = np.histogram(v_den, bins=edges, weights=w_den_r)[0]
+    p2 = np.histogram(v_den, bins=edges, weights=np.asarray(w_den_r) ** 2)[0]
+    keep = [len(edges) - 1]  # indices of retained edges, top first
+    acc, acc2 = 0.0, 0.0
+    for i in range(len(p) - 1, -1, -1):
+        acc, acc2 = acc + float(p[i]), acc2 + float(p2[i])
+        if acc > 0 and np.sqrt(acc2) <= max_rel_err * acc:
+            keep.append(i)
+            acc = acc2 = 0.0
+    if keep[-1] != 0:  # unsupported remainder at the bottom: absorb into the lowest closed bin
+        if len(keep) > 1:
+            keep[-1] = 0
+        else:
+            keep.append(0)
+    return edges[np.array(sorted(keep))]
+
+
 def closure_table(
     v_num: np.ndarray, w_num: np.ndarray, v_den: np.ndarray, w_den_r: np.ndarray, edges: np.ndarray
 ) -> dict[str, np.ndarray]:

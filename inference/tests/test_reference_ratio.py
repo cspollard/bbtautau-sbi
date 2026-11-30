@@ -328,3 +328,22 @@ def test_ensemble_p3_self_featurisation(tmp_path: Path) -> None:
     assert ens2.input_mode == "p3" and ens2.estimator.kl_prior == (-5.0, 10.0)
     assert ens2.estimator.log_sigmas == {"top": 0.5}
     np.testing.assert_allclose(ens2.scorer(kl="prior", psi="prior").score_pool(legacy_pool, dev), s1, rtol=1e-5, atol=1e-5)
+
+
+def test_merge_edges_for_mc_stat() -> None:
+    from pairs_bbtautau.reference_ratio import merge_edges_for_mc_stat
+
+    rng = np.random.default_rng(3)
+    v = rng.normal(size=20_000)
+    w = np.ones_like(v)
+    edges = np.linspace(-6.0, 6.0, 49)
+    merged = merge_edges_for_mc_stat(v, w, edges, 0.2)
+    assert merged[0] == edges[0] and merged[-1] == edges[-1]
+    assert set(merged) <= set(edges)
+    p = np.histogram(v, bins=merged, weights=w)[0]
+    p2 = np.histogram(v, bins=merged, weights=w**2)[0]
+    assert np.all(p > 0) and np.all(np.sqrt(p2) <= 0.2 * p + 1e-12)  # unit weights: >= 25 events per bin
+    # the well-populated core is untouched
+    core = edges[(edges > -2.0) & (edges < 2.0)]
+    assert set(core) <= set(merged)
+    assert np.array_equal(merge_edges_for_mc_stat(v, w, edges, None), edges)

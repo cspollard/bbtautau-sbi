@@ -890,7 +890,9 @@ class BinnedClassifierNuisanceModel:
 
     Bins: ``n_bins`` equal-width bins in the transformed score between 0 and the 98th percentile of
     signal scores (open-ended first/last bins), then merged from the highest score downward until
-    each bin holds at least ``min_sb_per_bin`` expected signal+background events. Templates (HH at
+    each bin holds at least ``min_sb_per_bin`` expected signal+background events and its nominal
+    background template has a relative MC statistical uncertainty sqrt(sum w^2)/sum w of at most
+    ``max_bkg_mc_rel_err`` (None disables the MC-stat requirement). Templates (HH at
     kl = 1, 0, 2, plus background, and their sum-of-squared-weights) are built from ``n_nuis_samples``
     nuisance draws from ``nuisance_model`` (shape nuisances re-score the shifted events), and
     ``log_likelihood_grid`` marginalises over them.
@@ -906,6 +908,7 @@ class BinnedClassifierNuisanceModel:
         n_bins: int = 25,
         min_sb_per_bin: float = 0.5,
         n_nuis_samples: int = 64,
+        max_bkg_mc_rel_err: float | None = 0.2,
         seed: int = 42,
         eps: float = 1e-6,
     ) -> None:
@@ -937,14 +940,26 @@ class BinnedClassifierNuisanceModel:
             np.histogram(nom_bkg_scores[b], bins=fine_edges, weights=split.processes[b].weights[:, 0])[0]
             for b in template_sampler.backgrounds
         )
+        fine_b = sum(
+            np.histogram(nom_bkg_scores[b], bins=fine_edges, weights=split.processes[b].weights[:, 0])[0]
+            for b in template_sampler.backgrounds
+        )
+        fine_b2 = sum(
+            np.histogram(nom_bkg_scores[b], bins=fine_edges, weights=split.processes[b].weights[:, 0] ** 2)[0]
+            for b in template_sampler.backgrounds
+        )
         # Merge from highest ln(1+s/b) bin downward so every bin has >= min_sb_per_bin expected events
+        # and enough background MC to support it (relative MC error of the background <= max_bkg_mc_rel_err).
         merged_edges = [np.inf]
-        acc_sb = 0.0
+        acc_sb = acc_b = acc_b2 = 0.0
         for i in range(len(fine_sb) - 1, 0, -1):
             acc_sb += float(fine_sb[i])
-            if acc_sb >= min_sb_per_bin:
+            acc_b += float(fine_b[i])
+            acc_b2 += float(fine_b2[i])
+            mc_ok = max_bkg_mc_rel_err is None or (acc_b > 0 and np.sqrt(acc_b2) <= max_bkg_mc_rel_err * acc_b)
+            if acc_sb >= min_sb_per_bin and mc_ok:
                 merged_edges.append(float(fine_edges[i]))
-                acc_sb = 0.0
+                acc_sb = acc_b = acc_b2 = 0.0
         merged_edges.append(-np.inf)
         self.bin_edges = np.unique(np.array(merged_edges[::-1], dtype=np.float64))
         self.n_bins = len(self.bin_edges) - 1

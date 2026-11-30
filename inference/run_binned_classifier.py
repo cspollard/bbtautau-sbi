@@ -69,6 +69,8 @@ def parse_args() -> argparse.Namespace:
                    help="PAIRS run directory (needs checkpoints/config.json, stage3_best.pt, stage2_cache/agg_test.pt).")
     p.add_argument("--n-bins", type=int, default=25, help="Initial number of ln(1+s/b) bins (before merging sparse bins).")
     p.add_argument("--min-sb-per-bin", type=float, default=0.5, help="Minimum expected signal+background events per bin after merging.")
+    p.add_argument("--max-bkg-mc-rel-err", type=float, default=0.2,
+                   help="Merge bins until the background template's relative MC stat error sqrt(sum w^2)/sum w is at most this (<= 0 disables).")
     p.add_argument("--binned-nuisances", choices=["nominal", "config"], default="nominal",
                    help="'nominal': templates at the nominal nuisance point; 'config': marginalise the saved nuisance model.")
     p.add_argument("--n-nuis-samples", type=int, default=64, help="Nuisance draws when --binned-nuisances config.")
@@ -197,7 +199,8 @@ def main() -> None:
     tmpl_sampler = ProcessSampler(splits["train_s3"], nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats)
     binned = BinnedClassifierNuisanceModel(
         clf, tmpl_sampler, feature_stats, nuis, device,
-        n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin, n_nuis_samples=n_nuis, seed=args.seed,
+        n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin,
+        max_bkg_mc_rel_err=(args.max_bkg_mc_rel_err if args.max_bkg_mc_rel_err > 0 else None), n_nuis_samples=n_nuis, seed=args.seed,
     )
     print(f"[binned] {binned.n_bins} bins after merging (n_bins={args.n_bins}, min_sb_per_bin={args.min_sb_per_bin})")
     test_scores = {

@@ -54,6 +54,7 @@ from pairs_bbtautau.reference_ratio import (
     class_names,
     class_yields,
     closure_table,
+    merge_edges_for_mc_stat,
     fit_calibration,
     linear_statistic_z,
     pool_targets,
@@ -85,6 +86,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=5e-4)
     p.add_argument("--steps", default="train,calibrate,validate")
     p.add_argument("--n-boot", type=int, default=100)
+    p.add_argument("--closure-max-bkg-rel-err", type=float, default=0.2,
+                   help="Merge closure bins until the reweighted background prediction has relative MC error <= this (<= 0: no merging).")
     p.add_argument("--input-features", default="p3", choices=["p3", "legacy"],
                    help="p3: per-jet tag bits + whitened (px, py, pz), per-event (m_bbtt, m_bb, m_tt) only. legacy: the old engineered features.")
     return p.parse_args()
@@ -226,6 +229,8 @@ def main() -> None:
     edges_lsb = np.concatenate([[-30.0], np.arange(-8.0, 6.01, 0.5), [30.0]])
 
     def closure(v_s, v_b, ws, r_b, edges=edges_lsb) -> dict:
+        thr = args.closure_max_bkg_rel_err if args.closure_max_bkg_rel_err > 0 else None
+        edges = merge_edges_for_mc_stat(v_b, w_b * r_b, edges, thr)
         t = closure_table(v_s, ws, v_b, w_b * r_b, edges)
         pull = (t["R"] - 1) / t["R_err"]
         ok = np.isfinite(pull) & (t["N"] > 0)

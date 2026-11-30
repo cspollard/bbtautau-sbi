@@ -101,6 +101,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tail-frac", type=float, default=0.05)
     p.add_argument("--n-bins", type=int, default=25)
     p.add_argument("--min-sb-per-bin", type=float, default=0.5)
+    p.add_argument("--max-bkg-mc-rel-err", type=float, default=0.2,
+                   help="Merge bins until the background template's relative MC stat error sqrt(sum w^2)/sum w is at most this (<= 0 disables).")
     p.add_argument("--n-nuis-samples", type=int, default=32)
     p.add_argument("--clf-epochs", type=int, default=30)
     p.add_argument("--clf-batches", type=int, default=150)
@@ -216,7 +218,8 @@ def main() -> None:
     tmpl_stat = ProcessSampler(splits["train_s3"], StatOnlyNuisanceModel(), hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     nuis_cfg = build_nuisance_model(cfg.nuisance)
     tmpl_marg = ProcessSampler(splits["train_s3"], nuis_cfg, hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
-    kw = dict(n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin, seed=args.seed)
+    kw = dict(n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin,
+        max_bkg_mc_rel_err=(args.max_bkg_mc_rel_err if args.max_bkg_mc_rel_err > 0 else None), seed=args.seed)
     b_nom = BinnedClassifierNuisanceModel(clf, tmpl_stat, fstats, StatOnlyNuisanceModel(), device, n_nuis_samples=1, **kw)
     b_marg = BinnedClassifierNuisanceModel(clf, tmpl_marg, fstats, nuis_cfg, device, n_nuis_samples=args.n_nuis_samples, **kw)
     logit = {p: clf.score_pool(pool, device).astype(np.float64)

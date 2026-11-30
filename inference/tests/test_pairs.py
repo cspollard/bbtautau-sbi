@@ -922,6 +922,14 @@ def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
     assert ll_nb.shape == (1, 11, 13) and np.all(np.isfinite(ll_nb))
     assert ll_pois.shape == (1, 11, 13) and np.all(np.isfinite(ll_pois))
 
+    # every bin's nominal background template is supported by MC (relative stat error <= 20%), except
+    # the bottom bin, which takes whatever is left (here the tiny synthetic pool may not reach 20% at all)
+    pool = splits["train_s3"].processes["top"]
+    sc_b = binned.transform_scores(clf.score_pool(pool, dev))
+    hb = np.histogram(sc_b, bins=binned.bin_edges, weights=pool.weights[:, 0])[0]
+    hb2 = np.histogram(sc_b, bins=binned.bin_edges, weights=pool.weights[:, 0] ** 2)[0]
+    assert np.all(hb > 0) and np.all(np.sqrt(hb2[1:]) <= 0.2 * hb[1:] + 1e-12)
+
 
 def test_logit_mu_jacobian_and_bounds() -> None:
     import math

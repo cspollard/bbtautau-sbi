@@ -39,8 +39,15 @@ on run_z0_comparison.py's (mu, kl) grid, which contains mu = 1 and kl = 1:
 At mu = 0 the likelihood does not depend on kl, so the PAIRS posterior is flat in kl there up to
 approximation error. pairs_simple vs lin_emb separates flow-head error from the cost of the composite test.
 
-Inputs: --output-dir with checkpoints/config.json and stage3_best.pt (only the embedder is used).
-Output: <output-dir>/probe_sufficiency/probe_sufficiency.json and a printed summary.
+MLP probes (``--mlp-probes``, on by default): the same read-outs with a small MLP in place of the ridge map
+(mlp_probe_raw, mlp_probe_yield, mlp_probe_yield_local, mlp_emb, mlp_counts; mlp_emb / mlp_counts are
+BCE classifiers of mu in {0,1} on the local ensemble). The gap lin_emb -> mlp_emb measures how much of
+the set-level information needs a non-linear read-out of [N*Tbar, N].
+
+Inputs: --output-dir with checkpoints/config.json and the checkpoint named by --checkpoint
+(default stage3_best.pt; only the embedder is used for the probes). With a Stage 1 checkpoint
+(e.g. --checkpoint stage1_best.pt) there is no trained flow head, so the pairs_* ladder is skipped.
+Output: <output-dir>/probe_sufficiency/probe_sufficiency.json (probe_sufficiency_<stem>/ for another checkpoint) and a printed summary.
 --reference PATH loads a pretrained ReferenceRatioEnsemble (kl=1 scorer) instead of training the legacy
 classifier; recorded as `classifier` in the json.
 
@@ -56,6 +63,8 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
+from torch import nn
 
 from pairs_bbtautau.benchmarks import (
     BinnedClassifierNuisanceModel,
@@ -78,13 +87,19 @@ def parse_args() -> argparse.Namespace:
         description="Linear-probe test: does N*Tbar contain the binned classifier fit's information?",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--output-dir", type=Path, required=True, help="PAIRS run dir (checkpoints/config.json + stage3_best.pt).")
+    p.add_argument("--output-dir", type=Path, required=True, help="PAIRS run dir (checkpoints/config.json + the checkpoint).")
+    p.add_argument("--checkpoint", type=str, default="stage3_best.pt",
+                   help="Checkpoint file in <output-dir>/checkpoints (or a path). A Stage 1 checkpoint skips the pairs_* ladder.")
+    p.add_argument("--no-mlp-probes", action="store_true", help="Skip the MLP probes.")
+    p.add_argument("--mlp-steps", type=int, default=3000, help="Max Adam steps per MLP probe (early-stopped on 20%% of its training ensemble).")
     p.add_argument("--n-probe-train", type=int, default=4000, help="Sets per probe training ensemble (prior, local).")
     p.add_argument("--n-null", type=int, default=4000, help="mu=0 test sets for the empirical null.")
     p.add_argument("--n-sm", type=int, default=2000, help="SM test sets.")
     p.add_argument("--probe-ridge", type=float, default=1e-3, help="Relative ridge strength.")
     p.add_argument("--n-bins", type=int, default=25, help="As in run_z0_comparison.py.")
     p.add_argument("--min-sb-per-bin", type=float, default=0.5, help="As in run_z0_comparison.py.")
+    p.add_argument("--max-bkg-mc-rel-err", type=float, default=0.2,
+                   help="Merge bins until the background template's relative MC stat error sqrt(sum w^2)/sum w is at most this (<= 0 disables).")
     p.add_argument("--clf-epochs", type=int, default=30)
     p.add_argument("--clf-batches", type=int, default=150)
     p.add_argument("--clf-patience", type=int, default=10)
@@ -111,6 +126,75 @@ class Ridge:
         return ((xs - self.mean) / self.std) @ self.w + self.ym
 
 
+class _SkipMLP(nn.Module):
+    """Linear map plus a two-hidden-layer SiLU MLP correction (so the probe nests the linear one)."""
+
+    def __init__(self, d_in: int, d_out: int, hidden: int):
+        super().__init__()
+        self.lin = nn.Linear(d_in, d_out)
+        self.mlp = nn.Sequential(nn.Linear(d_in, hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, d_out))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lin(x) + self.mlp(x)
+
+
+class MLPProbe:
+    """Small MLP read-out of standardised inputs: regression (MSE on standardised targets) or a BCE classifier.
+
+    Linear skip + MLP correction (strong decoupled weight decay on the MLP part only), trained on CPU with
+    AdamW and early-stopped on a random 20% of the given samples.
+    """
+
+    def __init__(self, xs: np.ndarray, ys: np.ndarray, *, classify: bool = False, steps: int = 3000,
+                 hidden: int = 128, weight_decay: float = 1.0, seed: int = 0):
+        g = torch.Generator().manual_seed(seed)
+        torch.manual_seed(seed)
+        self.mean, self.std = xs.mean(0), xs.std(0) + 1e-12
+        ys = ys.reshape(len(ys), -1).astype(np.float64)
+        self.classify = classify
+        self.ym, self.ys = (np.zeros(ys.shape[1]), np.ones(ys.shape[1])) if classify else (ys.mean(0), ys.std(0) + 1e-12)
+        x = torch.from_numpy(((xs - self.mean) / self.std).astype(np.float32))
+        y = torch.from_numpy(((ys - self.ym) / self.ys).astype(np.float32))
+        self.squeeze = ys.shape[1] == 1
+        self.net = _SkipMLP(x.shape[1], y.shape[1], hidden)
+        perm = torch.randperm(len(x), generator=g)
+        n_val = max(1, len(x) // 5)
+        vi, ti = perm[:n_val], perm[n_val:]
+        loss_fn = nn.BCEWithLogitsLoss() if classify else nn.MSELoss()
+        opt = torch.optim.AdamW([
+            {"params": self.net.lin.parameters(), "weight_decay": 1e-4},
+            {"params": self.net.mlp.parameters(), "weight_decay": weight_decay},
+        ], lr=1e-3)
+        best, best_state, since = float("inf"), None, 0
+        for step in range(steps):
+            self.net.train()
+            b = ti[torch.randint(len(ti), (min(256, len(ti)),), generator=g)]
+            loss = loss_fn(self.net(x[b]), y[b])
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            if step % 25 == 0:
+                self.net.eval()
+                with torch.no_grad():
+                    vl = float(loss_fn(self.net(x[vi]), y[vi]))
+                if vl < best:
+                    best, since = vl, 0
+                    best_state = {k: v.clone() for k, v in self.net.state_dict().items()}
+                else:
+                    since += 1
+                    if since >= 20:
+                        break
+        self.net.load_state_dict(best_state)
+        self.net.eval()
+
+    def __call__(self, xs: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            out = self.net(torch.from_numpy(((xs - self.mean) / self.std).astype(np.float32))).numpy().astype(np.float64)
+        out = out * self.ys + self.ym
+        return out[:, 0] if self.squeeze else out
+
+
 def pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a, b)[0, 1])
 
@@ -121,14 +205,23 @@ def main() -> None:
     seed_everything(args.seed)
     device = resolve_device(args.device)
     cfg = PairsConfig.load_json(args.output_dir / "checkpoints" / "config.json")
-    out_dir = args.output_dir / "probe_sufficiency"
+    stem = Path(args.checkpoint).stem
+    out_dir = args.output_dir / ("probe_sufficiency" if stem == "stage3_best" else f"probe_sufficiency_{stem}")
     out_dir.mkdir(parents=True, exist_ok=True)
     prior = UniformPrior2D(cfg.prior)
 
     processes = load_or_build_process_cache(cfg.data)
     splits, fstats = build_splits(processes, cfg.data)
-    model, _ = load_checkpoint(args.output_dir / "checkpoints" / "stage3_best.pt", cfg, prior, device)
+    ckpt_path = Path(args.checkpoint)
+    if not ckpt_path.is_absolute() and not ckpt_path.exists():
+        ckpt_path = args.output_dir / "checkpoints" / args.checkpoint
+    model, ckpt_extra = load_checkpoint(ckpt_path, cfg, prior, device)
     model.eval()
+    has_head = int(ckpt_extra.get("stage", 3)) >= 3
+    if not has_head:
+        print(f"[probe] {ckpt_path} is a Stage {ckpt_extra.get('stage')} checkpoint: pairs_* ladder skipped", flush=True)
+    methods = ("pairs", "binned") if has_head else ("binned",)
+    torch.set_num_threads(max(1, min(8, torch.get_num_threads())))
     emb = {n: _embed_split(model, splits[n], device=device, batch_size=2048) for n in ("test", "train_s3")}
 
     # Same classifier and binning as run_z0_comparison.py (same seed and arguments).
@@ -138,7 +231,8 @@ def main() -> None:
     )
     tmpl = ProcessSampler(splits["train_s3"], StatOnlyNuisanceModel(), hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     b_nom = BinnedClassifierNuisanceModel(clf, tmpl, fstats, StatOnlyNuisanceModel(), device, n_nuis_samples=1,
-                                          n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin, seed=args.seed)
+                                          n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin,
+        max_bkg_mc_rel_err=(args.max_bkg_mc_rel_err if args.max_bkg_mc_rel_err > 0 else None), seed=args.seed)
     logit = {
         n: {p: clf.score_pool(pool, device).astype(np.float64)
             for p, pool in splits[n].processes.items()}
@@ -169,7 +263,7 @@ def main() -> None:
     ) -> dict[str, np.ndarray]:
         keys = ["emb", "counts", "S_raw", "S_yield", "N"]
         if with_ladder:
-            keys += [f"{m}_{l}" for m in ("pairs", "binned") for l in LADDER]
+            keys += [f"{m}_{l}" for m in methods for l in LADDER]
         out: dict[str, list[np.ndarray]] = {k: [] for k in keys}
         for s in range(0, len(theta), 500):
             ds = sample_full_test_sets(smp, prior, fstats, 0, rng, fixed_theta=theta[s : s + 500])
@@ -182,13 +276,14 @@ def main() -> None:
             if with_ladder:
                 tb = (per_set_sums(ds, emb[split_name]) / np.maximum(n_ev, 1.0)).astype(np.float32)
                 lps = {
-                    "pairs": _pairs_logpost_grid(model, tb, ds.n_events, mu_grid, kl_grid, device),
                     "binned": np.concatenate([
                         b_nom.log_likelihood_grid(out["counts"][-1][c : c + 50, :-1], mu_grid, kl_grid,
                                                   include_mc_stat=not args.no_mc_stat)
                         for c in range(0, len(n_ev), 50)
                     ]),
                 }
+                if has_head:
+                    lps["pairs"] = _pairs_logpost_grid(model, tb, ds.n_events, mu_grid, kl_grid, device)
                 for m, lp in lps.items():
                     for l, v in ladder(lp).items():
                         out[f"{m}_{l}"].append(v)
@@ -227,6 +322,15 @@ def main() -> None:
         report["heldout_pearson"][f"{ens_name}/counts"] = [
             pearson(pred[:, k], ens["counts"][held_i, k]) for k in range(pred.shape[1])
         ]
+    if not args.no_mlp_probes:
+        for ens_name, ens in (("prior", tr_prior), ("local", tr_local)):
+            for tgt in ("S_raw", "S_yield"):
+                pr = MLPProbe(ens["emb"][fit_i], ens[tgt][fit_i], steps=args.mlp_steps, seed=args.seed)
+                rec = {"heldout": pearson(pr(ens["emb"][held_i]), ens[tgt][held_i])}
+                if ens_name == "prior":
+                    rec["on_local"] = pearson(pr(tr_local["emb"]), tr_local[tgt])
+                report["heldout_pearson"][f"mlp_{ens_name}/{tgt}"] = rec
+        print(f"[probe] MLP held-out probes done ({time.time() - t_start:.0f}s)", flush=True)
     for k, v in report["heldout_pearson"].items():
         if isinstance(v, dict):
             print(f"[probe] Pearson r  {k:16s} " + "  ".join(f"{a}={b:.4f}" for a, b in v.items()))
@@ -240,6 +344,16 @@ def main() -> None:
         "lin_emb": ("emb", Ridge(tr_local["emb"], y_loc, lam)),
         "lin_counts": ("counts", Ridge(tr_local["counts"], y_loc, lam)),
     }
+    if not args.no_mlp_probes:
+        mk = dict(steps=args.mlp_steps, seed=args.seed)
+        probes.update({
+            "mlp_probe_raw": ("emb", MLPProbe(tr_prior["emb"], tr_prior["S_raw"], **mk)),
+            "mlp_probe_yield": ("emb", MLPProbe(tr_prior["emb"], tr_prior["S_yield"], **mk)),
+            "mlp_probe_yield_local": ("emb", MLPProbe(tr_local["emb"], tr_local["S_yield"], **mk)),
+            "mlp_emb": ("emb", MLPProbe(tr_local["emb"], y_loc, classify=True, **mk)),
+            "mlp_counts": ("counts", MLPProbe(tr_local["counts"], y_loc, classify=True, **mk)),
+        })
+        print(f"[probe] MLP probes trained ({time.time() - t_start:.0f}s)", flush=True)
 
     # ---- calibrated Z0 on the test split, nominal nuisances -------------------------------------------
     rng_t = np.random.default_rng(args.seed + 1000)
@@ -252,12 +366,14 @@ def main() -> None:
         z0[name] = quant(empirical_z(te_sm[name], te_null[name], rng_cal)[1])
     for name, (key, pr) in probes.items():
         z0[name] = quant(empirical_z(pr(te_sm[key]), pr(te_null[key]), rng_cal)[1])
-    for m in ("pairs", "binned"):
+    for m in methods:
         for l in LADDER:
             z0[f"{m}_{l}"] = quant(empirical_z(te_sm[f"{m}_{l}"], te_null[f"{m}_{l}"], rng_cal)[1])
     report["z0_sm_nominal_q16_q50_q84"] = z0
     report["mean_N_null"] = float(te_null["N"].mean())
     report["classifier"] = clf_info
+    report["checkpoint"] = str(ckpt_path)
+    report["checkpoint_stage"] = ckpt_extra.get("stage")
     report["n_bins"] = int(b_nom.n_bins)
     report["args"] = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
     report["runtime_s"] = time.time() - t_start

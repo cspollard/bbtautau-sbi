@@ -1,10 +1,13 @@
 # Findings summary
 
-Last updated through: [2026-11-30 z0-map](findings/2026-11-30-z0-map.md). Detail, settings and caveats live in the linked files; numbers here are only copied from them. `outputs/` is git-ignored, so run directories exist only on the producing machine. Z0 numbers are median calibrated Z0 at the SM point (μ=1, κλ=1), nominal nuisances, unless stated.
+Last updated through: [2026-11-30 reference-ensemble-probes](findings/2026-11-30-reference-ensemble-probes.md). Detail, settings and caveats live in the linked files; numbers here are only copied from them. `outputs/` is git-ignored, so run directories exist only on the producing machine. Z0 numbers are median calibrated Z0 at the SM point (μ=1, κλ=1), nominal nuisances, unless stated.
 
 ## Current beliefs
 - PAIRS (Stage 1 embedder, Stage 2 N·T̄ aggregates, Stage 3 spline flow) now reaches Z0 ≈ 1.9 against ≈ 2.0-2.1 for the binned classifier fit, up from ≈ 1.1 in the production run ([stage3](findings/2026-11-30-stage3-lr-and-tilt.md), [production](findings/2026-11-29-production-z0-robustness.md)).
-- The embedding is no longer the bottleneck: with Stage 1 at μ ≤ 15 and 120 epochs at batch 2048, a linear read-out of N·T̄ reaches Z0 2.26, above the best linear read-out of the 17 bin counts (2.11) and the binned fit (2.09) ([stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md)).
+- Against the multiclass reference ensemble the embedding is the bottleneck again: the binned fit on the reference score reaches 2.68, unbinned S_yield 2.92, the best linear read-out of N·T̄ 2.26 (legacy-input Stage 1); per-event information is in the embedding (MLP R² 0.94 vs the reference) but only partly linear (R² 0.86), and only the linear part survives the sum ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md)).
+- p3 inputs + augmentation at the recommended Stage 1 budget are worse than legacy inputs (`lin_emb` 1.76 vs 2.26, same probes) ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md)).
+- Reference ensembles: both close at the SM in MC-supported bins (≤ 20% background MC error); the nominal one over-predicts s/b at extreme κλ for a few heavy background events (sum rules 1.2-1.4), the shape-marginal one does not (1.02-1.06) ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md)).
+- (Earlier, vs the legacy classifier) The embedding was no longer the bottleneck: with Stage 1 at μ ≤ 15 and 120 epochs at batch 2048, a linear read-out of N·T̄ reaches Z0 2.26, above the best linear read-out of the 17 bin counts (2.11) and the binned fit (2.09) ([stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md)).
 - The remaining loss (≈ 0.3-0.35 against `lin_emb`) is in Stage 3. Most of it (≈ 0.2) is in the flow's SM-vs-null density ratio before any fitting; fitting μ and marginalising κλ costs a further 0.1-0.18 for PAIRS against 0.03 for the binned fit ([lr-ladder](findings/2026-11-30-lr-ladder.md)).
 - Stage 3 was under-trained at lr 4e-4; 3× lr gives +0.18 at nominal and +0.1 to +0.4 under nuisance shifts. A low-μ-tilted training prior changes little ([stage3](findings/2026-11-30-stage3-lr-and-tilt.md)).
 - Robustness: PAIRS and the nuisance-marginalised binned fit are the only statistics that survive nuisance shifts. PAIRS keeps false-positive rates P(Z>2) ≤ 3.1% at every shifted point in the mu15 runs; binned_marg reaches 10.8% at DYbb +1σ and loses power at DYbb −1σ ([stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md), [production](findings/2026-11-29-production-z0-robustness.md)).
@@ -24,6 +27,9 @@ Last updated through: [2026-11-30 z0-map](findings/2026-11-30-z0-map.md). Detail
 | PAIRS 68% width of μ given κλ = 1, at the SM | 1.25, coverage 0.82 (binned 1.31, coverage 0.63–0.69) | `mu15_lr3` | [z0-map](findings/2026-11-30-z0-map.md) |
 | PAIRS q0 (ladder, κλ marginalised, μ maximised) | 1.94 (lr3), 1.89 (tilt) | `mu15_lr3`, `mu15_tilt` | [ladder](findings/2026-11-30-lr-ladder.md) |
 | PAIRS Z0, worst nuisance point (top +1σ) | 1.72 | `mu15_tilt` (lr3: 1.60) | [stage3](findings/2026-11-30-stage3-lr-and-tilt.md) |
+| Binned fit on the reference ensemble score (7 MC-supported bins), simple / q0 | 2.69 / 2.68 | `reference_ratio_p3_nominal` | [reference-probes](findings/2026-11-30-reference-ensemble-probes.md) |
+| S_yield on the reference ensemble (unbinned) | 2.92 | `reference_ratio_p3_nominal` | [reference-probes](findings/2026-11-30-reference-ensemble-probes.md) |
+| Linear read-out of reference-binned counts (`lin_counts`) | 2.71 | `reference_ratio_p3_nominal` | [reference-probes](findings/2026-11-30-reference-ensemble-probes.md) |
 | Linear read-out of N·T̄ (`lin_emb`) | 2.26 | `mu15_long` | [stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md) |
 | Linear read-out of binned counts (`lin_counts`) | 2.11 | all (classifier retrained identically) | [stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md) |
 | Binned fit, nominal / marginalised | 2.09 / 2.01 | `run_z0_comparison.py` | [stage1-mu15-long](findings/2026-11-30-stage1-mu15-long.md) |
@@ -35,11 +41,12 @@ Last updated through: [2026-11-30 z0-map](findings/2026-11-30-z0-map.md). Detail
 | Estimated exact-posterior reach on this embedding | ≈ 2.15 | estimate from `lin_emb` minus binned composite cost | [stage3](findings/2026-11-30-stage3-lr-and-tilt.md) |
 
 ## Recommended settings (current best)
-Stage 1 `--stage1-mu-max 15 --stage1-epochs 120 --stage1-batch-size 2048 --stage1-patience 120` (plus the production flags: `--nuisances norm`, k-factor 3, ℓ=256, `--no-stage1-iw`, `--stage1-clf-is`, `--stage1-n2-frac 0.95`); Stage 3 `--stage3-lr 1.2e-3`. Defaults are not representative ([default-vs-binned](findings/2026-11-29-default-vs-binned.md), [embedding-matches-classifier](findings/2026-11-29-embedding-matches-classifier.md)). Note that μ range and training length were changed together, so which is needed is not established.
+Stage 1 `--stage1-mu-max 15 --stage1-epochs 120 --stage1-batch-size 2048 --stage1-patience 120` (plus the production flags: `--nuisances norm`, k-factor 3, ℓ=256, `--no-stage1-iw`, `--stage1-clf-is`, `--stage1-n2-frac 0.95`); Stage 3 `--stage3-lr 1.2e-3`. Defaults are not representative ([default-vs-binned](findings/2026-11-29-default-vs-binned.md), [embedding-matches-classifier](findings/2026-11-29-embedding-matches-classifier.md)). Note that μ range and training length were changed together, so which is needed is not established. Stage 1 with p3 inputs + augmentation is not yet better than legacy inputs at this budget ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md)).
 
 ## Status of all findings
 | Date / file | Topic | Status |
 |---|---|---|
+| [reference-probes](findings/2026-11-30-reference-ensemble-probes.md) | Reference ensembles; Stage 1 (p3+aug vs legacy) per-event and per-dataset probes vs the reference | current |
 | [2026-11-30 z0-map](findings/2026-11-30-z0-map.md) | Z0, limits and intervals over (μ, κλ), nuisance shifts, prior-predictive null | current |
 | [2026-11-30 lr-ladder](findings/2026-11-30-lr-ladder.md) | Where PAIRS loses Z0 against the embedding | current |
 | [2026-11-30 stage3-lr-and-tilt](findings/2026-11-30-stage3-lr-and-tilt.md) | Head lr ×3, tilted prior | current (capacity conclusion refined by ladder) |
@@ -63,6 +70,8 @@ Stage 1 `--stage1-mu-max 15 --stage1-epochs 120 --stage1-batch-size 2048 --stage
 | "Use production settings for comparisons" | Use mu15_long + lr 1.2e-3 | [default-vs-binned](findings/2026-11-29-default-vs-binned.md), [stage3](findings/2026-11-30-stage3-lr-and-tilt.md) |
 
 ## Open questions
+- Stage 1 with p3 inputs: longer training, or a distillation term toward the reference per-event ln(1+s/b), or reference-based importance sampling, to put the ratio linearly into the embedding ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md)).
+- Nominal reference ensemble at extreme κλ: is the s/b excess on a few heavy background events fixed by shape smearing alone (marginal ensemble) or by more regularisation ([reference-probes](findings/2026-11-30-reference-ensemble-probes.md))?
 - A profiled binned fit (rate nuisances fitted, not sampled) as the fair robustness baseline for the prior-predictive comparison ([z0-map](findings/2026-11-30-z0-map.md)).
 - PAIRS q0 saturation near 20: is it the spline flow's tail bound or the μ = 0 boundary? Matters for any 5σ claim ([z0-map](findings/2026-11-30-z0-map.md)).
 - κλ interval coverage away from the SM, and the high shift of the κλ-marginalised μ posterior at large μ ([z0-map](findings/2026-11-30-z0-map.md)).
