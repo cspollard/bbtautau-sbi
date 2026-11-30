@@ -170,8 +170,11 @@ class TrainConfig:
     # (clf or reference IS); importance weights are <= 1 / (1 - a).
     stage1_is_mix: float = 0.5
     # "within": tilt every process within itself (process probabilities at the true yields); "split": per slot
-    # (1 - a) nominal + a/2 untilted HH + a/2 background tilted by the score across all backgrounds.
+    # (1 - a) nominal + a/2 untilted HH + a/2 background tilted by the score across all backgrounds; "thin": draw
+    # unweighted from the thinned model lambda(x) pi(x), pi = (1 + r) / (1 + r / r_sat), r = p_s/p_b (ratio score),
+    # r_sat = B / (stage1_thin_mu0 S); validation sets from the same thinned model; stage1_is_mix is ignored.
     stage1_is_mode: str = "within"
+    stage1_thin_mu0: float = 1.0
 
     # Stage 2: Embedding & dataset-level aggregate caching
     stage2_embed_batch_size: int = 2048

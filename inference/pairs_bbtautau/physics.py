@@ -524,6 +524,16 @@ def shape_marginal_split(split: SplitDataset, prior: ShapePrior, seed: int) -> S
     return type(split)(split_name=split.split_name, processes=pools, backgrounds=split.backgrounds, signal=split.signal)
 
 
+def thin_keep_probability(r: np.ndarray, r_sat: float) -> np.ndarray:
+    """Stage 1 thinning pi(r) = (1 + r) / (1 + r / r_sat) for r = p_s/p_b >= 0 (unnormalised).
+
+    Floor 1 in the background bulk (r << 1), growing like r for signal-like events, saturating at r_sat
+    (s/b = 1 at the chosen mu). See ``ProcessSampler`` ``is_mode="thin"``.
+    """
+    r = np.maximum(np.asarray(r, dtype=np.float64), 0.0)
+    return (1.0 + r) / (1.0 + r / float(r_sat))
+
+
 class ProcessSampler:
     """Vectorized event sampler for a single split (train_s1, train_s3, val or test).
 
@@ -544,6 +554,15 @@ class ProcessSampler:
             background pools, e.g. p_s/p_b with one global scale). With score = p_s/p_b, T is the
             background MC reshaped to the signal density. HH slots get weight pi_HH / ((1-a) pi_HH + a/2)
             (pi_HH = HH share of the expected events), background slots p / ((1-a) p + (a/2) T).
+            ``"thin"``: every slot is drawn, unweighted, from the thinned model q(x | theta, psi) proportional to
+            lambda(x | theta, psi) pi(x), with pi = (1 + r) / (1 + r / r_sat), r = ``event_scores`` read as p_s/p_b
+            (background-weighted mean 1, as ``ReferenceRatioImportanceSampler`` with ``score="ratio"`` gives) and
+            r_sat = B / (thin_mu0 S) (s/b = 1 at mu = thin_mu0, kl = 1). pi depends on x only, so ln q(x | theta) has
+            the x-dependence of ln lambda(x | theta) up to a theta-only normalisation: the sufficient statistic
+            Stage 1 targets is unchanged and no importance weights are used (they are returned as ones).
+            Process shares become Y_p(theta, psi) <pi>_p; events within a process are drawn proportional to w pi.
+            ``is_mix`` is ignored.
+        thin_mu0: the mu at which pi saturates (``"thin"`` only).
         augment: exact random phi-rotation / eta-flip of every sampled event (training splits only).
 
     All events are gathered and featurised through ``self.source`` (an ``EventSource``).
@@ -562,13 +581,29 @@ class ProcessSampler:
         augment: bool = False,
         is_mix: float = 0.5,
         is_mode: str = "within",
+        thin_mu0: float = 1.0,
     ) -> None:
         if not 0.0 <= is_mix < 1.0:
             raise ValueError(f"is_mix must be in [0, 1), got {is_mix}")
-        if is_mode not in ("within", "split"):
-            raise ValueError(f"is_mode must be 'within' or 'split', got {is_mode!r}")
+        if is_mode not in ("within", "split", "thin"):
+            raise ValueError(f"is_mode must be 'within', 'split' or 'thin', got {is_mode!r}")
         self.is_mix = float(is_mix)
         self.is_mode = is_mode
+        self.thin = is_mode == "thin" and event_scores is not None
+        self.thin_mean: dict[str, float] = {}
+        if self.thin:
+            if not all(p in event_scores for p in list(split.backgrounds) + [split.signal]):
+                raise ValueError("is_mode='thin' needs event_scores for every process")
+            if not thin_mu0 > 0.0:
+                raise ValueError(f"thin_mu0 must be > 0, got {thin_mu0}")
+            b_tot = sum(float(split.processes[b].weights[:, 0].sum()) for b in split.backgrounds)
+            s_sm = float(split.processes[split.signal].weights[:, 0].sum()) * float(hh_k_factor)
+            self.thin_r_sat = b_tot / (float(thin_mu0) * s_sm)
+            self.thin_mu0 = float(thin_mu0)
+            event_scores = {
+                p: thin_keep_probability(np.asarray(v, dtype=np.float64), self.thin_r_sat) for p, v in event_scores.items()
+            }
+            self.is_mix = 1.0  # events within a process drawn proportional to w * pi; process shares set in sampling
         self.split_tilt = is_mode == "split" and event_scores is not None
         if self.split_tilt and not all(b in event_scores for b in split.backgrounds):
             raise ValueError("is_mode='split' needs event_scores for every background")
@@ -604,6 +639,8 @@ class ProcessSampler:
                     raise ValueError(f"event_scores[{b}] must have shape ({pool.num_events},), got {s_b.shape}")
                 ws = p_b * s_b
                 ws_sum = float(ws.sum())
+                if self.thin:
+                    self.thin_mean[b] = ws_sum  # <pi>_b over the MC-weight distribution
                 q_score = ws / ws_sum if ws_sum > 0.0 else p_b
                 q_b = (1.0 - self.is_mix) * p_b + self.is_mix * q_score
                 self.bkg_prop_cdfs[b] = np.cumsum(q_b) / q_b.sum()
@@ -710,7 +747,20 @@ class ProcessSampler:
         else:
             row["n_eff_events"] = row["n_eff_events_flat"]
         out[self.signal] = row
+        if self.thin:  # process shares of the slots at mu = 1, kl = 1, nominal rates: true and thinned
+            y = {b: self.bkg_yields[b] for b in self.backgrounds}
+            y[self.signal] = float(self.hh_yield_sums[0])
+            yt = {k: v * (self.thin_mean[k] if k in self.thin_mean else self._thin_hh_mean(np.array([1.0]))[0]) for k, v in y.items()}
+            z, zt = sum(y.values()), sum(yt.values())
+            for k in out:
+                out[k]["slot_share_true"] = y[k] / z
+                out[k]["slot_share"] = yt[k] / zt
         return out
+
+    def _thin_hh_mean(self, kls: np.ndarray) -> np.ndarray:
+        """<pi>_HH at each kl: sum_i w_i(kl) pi_i / sum_i w_i(kl) (negative-weight clamp ignored)."""
+        c = np.stack(hh_reweight_coefficients(np.asarray(kls, dtype=np.float64)), axis=1)
+        return (c @ self._hh_T) / np.maximum(c @ self._hh_S, 1e-300)
 
     def total_bkg_yield(self, psi: dict[str, float] | None = None) -> float:
         """Expected total background events, with the nuisance rate multipliers of ``psi`` applied."""
@@ -913,6 +963,10 @@ class ProcessSampler:
             hh_mults = self.nuisance_model.rate_multipliers(self.signal, psi, batch_size)
             hh_y = hh_y * hh_mults
         yields[:, -1] = np.maximum(hh_y, 0.0)
+        if self.thin:  # thinned model: process shares Y_p <pi>_p
+            for idx, b in enumerate(self.backgrounds):
+                yields[:, idx] *= self.thin_mean[b]
+            yields[:, -1] *= np.maximum(self._thin_hh_mean(theta[:, 1]), 0.0)
 
         probs = yields / yields.sum(axis=1, keepdims=True)
         cdfs = np.cumsum(probs, axis=1)
@@ -983,6 +1037,8 @@ class ProcessSampler:
             slot_ratios[hh_rows, hh_cols] = hh_ratio[hh_rows] if tilt_ev is not None else hh_iw
 
         if return_is_weights:
+            if self.thin:  # the thinned model is the training model: no weights
+                slot_ratios[:] = 1.0
             is_weights = np.prod(slot_ratios, axis=1).astype(np.float32)
             return (
                 torch.from_numpy(out_jets),

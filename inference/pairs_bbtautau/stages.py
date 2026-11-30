@@ -192,6 +192,11 @@ def train_stage1(
             seed=tcfg.seed,
             augment=tcfg.augment,
         )
+    thin = tcfg.stage1_is_mode == "thin"
+    if thin and importance_sampler is None:
+        raise ValueError("stage1_is_mode='thin' needs stage1_reference_is (or an importance_sampler)")
+    if thin and getattr(importance_sampler, "score", None) != "ratio":
+        raise ValueError("stage1_is_mode='thin' needs the p_s/p_b ('ratio') score")
     event_scores = importance_sampler.score_split(train_split) if importance_sampler is not None else None
     train_sampler = ProcessSampler(
         train_split,
@@ -202,13 +207,25 @@ def train_stage1(
         augment=tcfg.augment,
         is_mix=tcfg.stage1_is_mix,
         is_mode=tcfg.stage1_is_mode,
+        thin_mu0=tcfg.stage1_thin_mu0,
     )
     if event_scores is not None:
         for proc, row in train_sampler.proposal_summary().items():
             print(f"[stage1 IS] {proc:6s} " + "  ".join(f"{k}={v:.4g}" for k, v in row.items()), flush=True)
-        print(f"[stage1 IS] mode={tcfg.stage1_is_mode} mix={tcfg.stage1_is_mix} weight bound {1.0 / (1.0 - tcfg.stage1_is_mix):.3g}", flush=True)
+        if thin:
+            print(f"[stage1 IS] mode=thin mu0={tcfg.stage1_thin_mu0} r_sat={train_sampler.thin_r_sat:.4g} unweighted; "
+                  "validation sets drawn from the same thinned model", flush=True)
+        else:
+            print(f"[stage1 IS] mode={tcfg.stage1_is_mode} mix={tcfg.stage1_is_mix} weight bound {1.0 / (1.0 - tcfg.stage1_is_mix):.3g}", flush=True)
+    # Thin mode: the thinned model is the Stage 1 model, so validation sets come from it too.
     val_sampler = ProcessSampler(
-        val_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats
+        val_split,
+        nuis,
+        hh_k_factor=cfg.data.hh_k_factor,
+        feature_stats=feature_stats,
+        event_scores=importance_sampler.score_split(val_split) if thin else None,
+        is_mode="thin" if thin else "within",
+        thin_mu0=tcfg.stage1_thin_mu0,
     )
     m_max = max(2, int(tcfg.stage1_m_max))
     model.to(device)

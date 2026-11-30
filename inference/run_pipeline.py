@@ -175,9 +175,12 @@ def parse_args() -> argparse.Namespace:
                    help="Importance score: p_s/p_b (ratio) or p_s/(p_s+p_b) (posterior).")
     p.add_argument("--stage1-is-mix", type=float, default=0.5,
                    help="Fraction of the Stage 1 per-event proposal drawn from the score-tilted density (rest nominal).")
-    p.add_argument("--stage1-is-mode", choices=["within", "split"], default="within",
+    p.add_argument("--stage1-is-mode", choices=["within", "split", "thin"], default="within",
                    help="'within': tilt each process within itself (process shares at the true yields); 'split': per slot "
-                        "(1-a) nominal + a/2 untilted HH + a/2 background tilted by the score across all backgrounds.")
+                        "(1-a) nominal + a/2 untilted HH + a/2 background tilted by the score across all backgrounds; "
+                        "'thin': unweighted draws from the thinned model lambda*pi, pi = (1+r)/(1+r/r_sat), r = p_s/p_b.")
+    p.add_argument("--stage1-thin-mu0", type=float, default=1.0,
+                   help="Thin mode: pi saturates where s/b = 1 at this mu (kl = 1).")
     p.add_argument("--detector-smearing", action="store_true",
                    help="Smear every event once with the fixed features.DetectorResponse before splitting.")
 
@@ -284,6 +287,7 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage1_is_score=args.stage1_is_score,
             stage1_is_mix=args.stage1_is_mix,
             stage1_is_mode=args.stage1_is_mode,
+            stage1_thin_mu0=args.stage1_thin_mu0,
             stage2_n_train_sets=args.stage2_train_sets,
             stage2_n_val_sets=args.stage2_val_sets,
             stage2_n_test_sets=args.stage2_test_sets,

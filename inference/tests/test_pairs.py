@@ -907,6 +907,13 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     cfg.train.stage1_is_mode, cfg.train.stage1_is_mix = "split", 2.0 / 3.0
     hist_split = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist_split["val_nll"]) == 2 and all(np.isfinite(hist_split["val_nll"]))
+    cfg.train.stage1_is_mode = "thin"
+    hist_thin = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    assert len(hist_thin["val_nll"]) == 2 and all(np.isfinite(hist_thin["val_nll"]))
+    cfg.train.stage1_is_score = "posterior"
+    with pytest.raises(ValueError, match="ratio"):
+        train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    cfg.train.stage1_is_score = "ratio"
     cfg.train.stage1_is_mode, cfg.train.stage1_is_mix = "within", 0.8
     with pytest.raises(ValueError):
         ProcessSampler(splits["train_s1"], event_scores=sc, is_mix=1.0)
@@ -959,6 +966,53 @@ def test_split_mode_sampler_unbiased(is_mix):
         ProcessSampler(split, event_scores=scores, is_mode="global")
     with pytest.raises(ValueError, match="every background"):
         ProcessSampler(split, event_scores={"top": scores["top"]}, is_mode="split")
+
+
+def test_thin_mode_sampler_draws_thinned_model():
+    """is_mode='thin': unweighted draws from lambda(x|theta) pi(x); process shares Y_p <pi>_p, events w pi."""
+    from pairs_bbtautau.physics import hh_reweight_coefficients, thin_keep_probability
+
+    split = _synthetic_small_set_split()
+    for k, p in enumerate(("top", "dy", "HH")):
+        split.processes[p].evt_features[:, 4] = k  # process tag
+    scores = {p: np.exp(1.5 * split.processes[p].evt_features[:, 0].astype(np.float64)) for p in ("top", "dy", "HH")}
+    scores["HH"] *= 5.0  # signal more signal-like than the backgrounds
+    ps = ProcessSampler(split, hh_k_factor=3.0, event_scores=scores, is_mode="thin", thin_mu0=2.0)
+    nom = ProcessSampler(split, hh_k_factor=3.0)
+    b_tot = sum(nom.bkg_yields.values())
+    s_sm = float(split.processes["HH"].weights[:, 0].sum()) * 3.0
+    assert np.isclose(ps.thin_r_sat, b_tot / (2.0 * s_sm))
+    pi = {p: thin_keep_probability(scores[p], ps.thin_r_sat) for p in scores}
+    assert np.all(pi["top"] >= 1.0) and np.all(pi["top"] <= 1.0 + ps.thin_r_sat)
+
+    rs = np.random.default_rng(9)
+    n = 200_000
+    theta = np.tile([[0.5, 2.0]], (n, 1))
+    _, _, ef, iw = ps.sample_small_sets_batch(theta, np.ones(n, dtype=np.int64), rs, return_is_weights=True)
+    ef = ef[:, 0].numpy().astype(np.float64)
+    assert np.all(iw.numpy() == 1.0)
+
+    c = np.array(hh_reweight_coefficients(2.0))
+    y, wp, exp_f = {}, {}, {}
+    for p in ("top", "dy", "HH"):
+        pool = split.processes[p]
+        w = np.maximum(pool.weights @ c if p == "HH" else pool.weights[:, 0], 0.0)
+        wp[p] = w * pi[p]
+        exp_f[p] = float(wp[p] @ pool.evt_features[:, 0]) / wp[p].sum()
+        y[p] = nom.bkg_yields[p] if p != "HH" else float(nom.hh_expected_yield(0.5, 2.0))
+        y[p] *= wp[p].sum() / w.sum()  # Y_p <pi>_p
+    tot = sum(y.values())
+    for k, p in enumerate(("top", "dy", "HH")):
+        sel = ef[:, 4] == k
+        assert abs(sel.mean() - y[p] / tot) < 0.006
+        assert abs(ef[sel, 0].mean() - exp_f[p]) < 0.03
+    summ = ps.proposal_summary()
+    assert abs(sum(r["slot_share"] for r in summ.values()) - 1.0) < 1e-9
+    assert summ["HH"]["slot_share"] > summ["HH"]["slot_share_true"]  # signal enriched
+    with pytest.raises(ValueError, match="every process"):
+        ProcessSampler(split, event_scores={"top": scores["top"]}, is_mode="thin")
+    with pytest.raises(ValueError, match="thin_mu0"):
+        ProcessSampler(split, event_scores=scores, is_mode="thin", thin_mu0=0.0)
 
 
 def test_binned_nominal_classifier_non_nominal_nuisance() -> None:
