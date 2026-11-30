@@ -1,6 +1,6 @@
 # 2026-11-30: Stage 1 with 90% p_s/p_b importance sampling from the smeared shape-marginal reference ensemble
 
-Status: current.  
+Status: current. Follow-up runs (50/50 and split mode): [stage1-is-mix-and-split](2026-11-30-stage1-is-mix-and-split.md).  
 Runs: `p3_refis90_sm_mu15` (Stage 1 only), compared with `p3_aug_mu15`. References: `reference_ratio_p3_smeared_marginal` (sampler) and `reference_ratio_p3_smeared_nominal` (probes).  
 Code: `main` at `bc0f9dd`; `run_pipeline.py --stage stage1`, `check_llr_embedding.py --reference`, `run_probe_sufficiency.py --checkpoint stage1_best.pt --reference`.
 
@@ -114,9 +114,11 @@ The plot is in `outputs/p3_refis90_sm_mu15/figs/stage1_loss_vs_p3_aug.png`.
 The embedding-independent reference columns (S_yield, `lin_counts`, binned) show the cost of smearing: about 0.15 for S_yield and about 0.4 for the binned fit.
 
 ### Why: the ratio tilt collapses the effective sample
-The effective sample size ESS = 1/Σq², with q the normalised drawing probability per event, was computed on `train_s1` with the same ensemble (`scratchpad/is_ess.py`).
+The table gives the effective number of distinct events drawn, 1/Σq², where q is each event's normalised drawing probability. It was computed on `train_s1` with the same ensemble (`scratchpad/is_ess.py`). Earlier versions of this file called it "ESS".
 
-| process | events | ESS, flat | ESS, ratio 0.1/0.9 (this run) | ESS, ratio 0.5/0.5 | top-100 share of the tilted part | ESS, posterior 0.1/0.9 |
+It measures how concentrated the draws are, not how spread out the weights are. The Kish ESS of the per-slot weights is bounded by E_q[w²] ≤ 1/(1 − a), so it is at least 1 − a of the draws: 10% here, 50% at 0.5/0.5.
+
+| process | events | 1/Σq², flat | 1/Σq², ratio 0.1/0.9 (this run) | 1/Σq², ratio 0.5/0.5 | top-100 share of the tilted part | 1/Σq², posterior 0.1/0.9 |
 |---|---|---|---|---|---|---|
 | HH | 27 690 | 19 243 | **98** | 313 | 0.43 | 19 688 |
 | top | 442 000 | 441 995 | 2 204 | 7 061 | 0.09 | 194 452 |
@@ -143,6 +145,7 @@ The posterior score p_s/(p_s + p_b) is nearly flat for most events, so it barely
   - a score with bounded dynamic range: the capped informativeness g = E[s/(μs + b)], ln-tempering of the ratio, or the posterior score;
   - a flat fraction of at least 50% until ESS is checked;
   - ESS per process logged at sampler construction, so a collapse is visible before training.
+  - The rationale, a score-weighted proposal q ∝ p·|u_μ| and the approximations it makes, is in `inference/REFERENCE_RATIO.md`, under "What the sampler approximates".
 - **Not established:** whether a longer run would recover. The validation curve was still falling, but the ESS collapse caps what it can learn from the tilted part.
 
 Summary impact:

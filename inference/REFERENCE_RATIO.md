@@ -133,6 +133,47 @@ detector response must match the run's `--detector-smearing`.
 Scores share one global scale across pools, and Stage 1 prints the proposal's effective number of
 distinct events per process (`[stage1 IS]` lines) before training.
 
+#### What the sampler approximates
+
+No sampler here is optimal. The p_s/p_b tilt rests on a chain of approximations, listed so that each one can be questioned.
+
+1. **The exact optimum is not usable.**
+   - With p/q weights, any q gives an unbiased loss.
+   - The q that minimises gradient variance is q ∝ p · ‖∇_φ ℓ(x)‖, the per-event gradient norm of the Stage 1 loss.
+   - That depends on φ and changes during training.
+   - Building it from the model's own gradients, or from derivatives of q_φ, is self-reinforcing: events the model ignores are never drawn, so it never learns they matter.
+2. **Proxy: physics information instead of gradient norm.**
+   - An event matters for learning t(x) to the extent that it carries information about θ.
+   - In the extended likelihood the per-event score is u(x; θ) = ∇_θ ln(μ s + b):
+     - u_μ = s/(μ s + b);
+     - u_κλ = μ ∂_κλ s/(μ s + b).
+   - The event's Fisher contribution is u uᵀ.
+   - Near θ₀, t(x) ∝ u(x; θ₀) is a sufficient summary. That is the target Stage 1 has to learn.
+3. **Score-weighted proposal.**
+   - q ∝ p · |u_μ| puts draws where the target t(x) varies.
+   - Weighting by u uᵀ (the Fisher contribution) would concentrate draws more: on background-dominated events that gives q ∝ s²/b instead of s.
+   - Split mode realises q ∝ p · |u_μ| in its two limits:
+     - **Background-dominated events** (μ s ≪ b): u_μ ≈ s/b and p ≈ b, so q ∝ s. That is the background MC reshaped to p_s, the T component.
+     - **Signal-dominated events** (μ s ≫ b): u_μ → 1/μ is constant, so q is untilted. That is the untilted HH(κλ) component.
+   - The `within` mode breaks the second limit. It tilts HH by p_s/p_b, which is unbounded where u_μ saturates, so HH draws collapse onto about 100 events.
+4. **Approximations currently made:**
+   - only the μ score is used, at μ → 0 for the background tilt. The κλ score and the nuisance scores are ignored;
+   - the score is averaged over the κλ and rate priors, not evaluated at each set's θ;
+   - it is a per-event score, which ignores the rest of the set. That is reasonable for N = 2 sets, less so for large N;
+   - the (1 − a) p component is defensive. It bounds the weights at 1/(1 − a) and keeps draws where u ≈ 0, where t(x) must still learn to be flat.
+
+**Caveat from the runs** ([findings/2026-11-30-stage1-is-mix-and-split.md](../findings/2026-11-30-stage1-is-mix-and-split.md)):
+- The weight applies per set: it is the product of the slot weights.
+- With unbiased weights, oversampling HH in `split` mode gives HH-containing sets weight ≈ 3π_HH. The objective is unchanged and only the gradient noise moves, and the split run came out worse than 50/50 `within`.
+- Spending more of the budget on informative sets needs a biased training distribution, not unbiased importance sampling.
+
+**Superseded by thin mode** ([STAGE1_THINNING.md](STAGE1_THINNING.md), [findings/2026-11-30-stage1-thin.md](../findings/2026-11-30-stage1-thin.md)):
+- `--stage1-is-mode thin` trains without weights on the thinned model λ(x | θ, ψ)·π(x), with π = (1 + r)/(1 + r/r_sat).
+- The thinning does not depend on θ, so the per-event sufficient statistic is unchanged. Stage 3 removes the bias.
+- It gave `lin_emb` 1.61, against 1.26 for 50/50 `within`. The weighted modes above remain for comparison.
+
+A closer approximation would tilt each set by |u_μ| at that set's (μ, κλ), which is bounded by 1/μ, and add the κλ score. That needs per-set reference scores, which the current sampler avoids.
+
 ```bash
 uv run python run_pipeline.py --stage stage1 --nuisances norm --k-factor 3.0 --embed-dim 256 --no-stage1-iw \
   --stage1-reference-is outputs/reference_ratio_p3_smeared_marginal/reference_ratio.pt --stage1-is-mode split --stage1-is-mix 0.667 \
