@@ -44,6 +44,8 @@ import torch
 from pairs_bbtautau.benchmarks import train_nominal_classifier
 from pairs_bbtautau.config import PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
+from pairs_bbtautau.features import ShapePrior
+from pairs_bbtautau.physics import shape_marginal_split
 from pairs_bbtautau.physics import hh_reweight_coefficients
 from pairs_bbtautau.reference_ratio import (
     MulticlassRatioNet,
@@ -77,6 +79,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--patience", type=int, default=12)
     p.add_argument("--max-minutes", type=float, default=None, help="Wall-clock cap per member.")
     p.add_argument("--no-augment", action="store_true", help="Disable the exact phi-rotation / eta-flip augmentation.")
+    p.add_argument("--shape-marginal", action="store_true",
+                   help="Train on the JES/TES/JER prior-marginal densities (config nuisance sigmas): fresh prior shifts "
+                        "per training event; val/train_s3/test events each shifted by one fixed prior draw.")
     p.add_argument("--weight-decay", type=float, default=5e-4)
     p.add_argument("--steps", default="train,calibrate,validate")
     p.add_argument("--n-boot", type=int, default=100)
@@ -109,6 +114,12 @@ def main() -> None:
     processes = load_or_build_process_cache(cfg.data)
     splits, fstats = build_splits(processes, cfg.data)
     del processes
+    shape_prior = None
+    if args.shape_marginal:
+        shape_prior = ShapePrior(cfg.nuisance.jes_sigma, cfg.nuisance.tes_sigma, cfg.nuisance.jer_sigma)
+        for i, name in enumerate(("val", "train_s3", "test")):
+            splits[name] = shape_marginal_split(splits[name], shape_prior, seed=cfg.data.split_seed + 7919 * (i + 1))
+        log(f"[ref] shape-marginal densities: {shape_prior}; val/train_s3/test shifted by one prior draw per event")
     tr = splits["train_s1"]
     classes = class_names(tr)
     hh_y, bkg_y = class_yields(tr, cfg.data.hh_k_factor)
@@ -135,7 +146,7 @@ def main() -> None:
             net, h = train_ratio_member(
                 tr, splits["val"], cfg.model, device, epochs=args.epochs, batches_per_epoch=args.batches,
                 batch_size=args.batch_size, lr=args.lr, weight_decay=args.weight_decay, patience=args.patience, seed=args.seed + k,
-                augment=not args.no_augment,
+                augment=not args.no_augment, shape_prior=shape_prior,
                 max_seconds=None if args.max_minutes is None else 60 * args.max_minutes, log=log,
             )
             h["seconds"] = time.time() - t0
@@ -177,7 +188,8 @@ def main() -> None:
     best_mode = min(CAL_MODES, key=lambda m: ce[f"val/{m}"])
     ens.calibration = cals[best_mode]
     ens.meta = {"config_dir": str(args.config_dir), "n_members": len(members), "calibration_mode": best_mode,
-                "train_split": "train_s1", "augment": not args.no_augment, "weight_decay": args.weight_decay, "early_stop_split": "val", "calib_split": "train_s3", "hh_k_factor": cfg.data.hh_k_factor,
+                "train_split": "train_s1", "augment": not args.no_augment,
+                "shape_prior": None if shape_prior is None else shape_prior.to_dict(), "weight_decay": args.weight_decay, "early_stop_split": "val", "calib_split": "train_s3", "hh_k_factor": cfg.data.hh_k_factor,
                 "input_features": fstats.mode, "kl_prior": list(kl_prior), "log_sigmas": dict(cfg.nuisance.log_sigmas),
                 "seeds": [args.seed + k for k in range(len(members))]}
     ens.save(out / "reference_ratio.pt")

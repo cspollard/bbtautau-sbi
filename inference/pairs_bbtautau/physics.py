@@ -39,6 +39,7 @@ from .features import (  # noqa: F401  (apply_shape_nuisance_to_raw_jets re-expo
     EventBatch,
     EventFeaturizer,
     FeatureStats,
+    ShapePrior,
     apply_shape_nuisance_to_raw_jets,
     featurize_raw_jets,
 )
@@ -359,6 +360,9 @@ class EventSource:
         augment: apply the exact random phi-rotation / eta-flip (``EventFeaturizer.augment``) to every
             event returned by ``inputs`` / ``draw`` (training only).
         hh_k_factor: multiplies the HH weights.
+        shape_prior: if given, every event returned by ``draw`` gets its own JES/TES/JER shift drawn
+            from this prior (training on the shape-marginal densities); events failing the
+            re-selection are redrawn.
 
     ``weights(proc, kl)`` are the per-event expected yields (HH at kappa_lambda ``kl``, negative weights
     clamped to 0), ``draw_indices`` draws i.i.d. events from them, ``inputs`` featurises chosen events
@@ -372,16 +376,18 @@ class EventSource:
         featurizer: EventFeaturizer | None = None,
         augment: bool = False,
         hh_k_factor: float = 1.0,
+        shape_prior: ShapePrior | None = None,
     ) -> None:
         self.split = split
+        self.shape_prior = shape_prior
         self.signal = split.signal
         self.backgrounds = split.backgrounds
         if featurizer is None:  # the split's own (None for hand-built pools: cached features only)
             featurizer = getattr(next(iter(split.processes.values())), "featurizer", None)
         self.featurizer = featurizer
         self.augment = bool(augment)
-        if self.augment and featurizer is None:
-            raise ValueError("augmentation needs a featurizer")
+        if (self.augment or shape_prior is not None) and featurizer is None:
+            raise ValueError("augmentation and shape priors need a featurizer")
         self.hh_k_factor = float(hh_k_factor)
         self._bkg_cdf: dict[str, np.ndarray | None] = {}
         for b in self.backgrounds:
@@ -456,7 +462,18 @@ class EventSource:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """``n`` weighted i.i.d. events of ``proc``: (jet_feats, jet_mask, evt_feats, idx)."""
         idx = self.draw_indices(proc, n, rng, kl, weights)
-        jf, jm, ef, _ = self.inputs(proc, idx, rng)
+        if self.shape_prior is None:
+            jf, jm, ef, _ = self.inputs(proc, idx, rng)
+            return jf, jm, ef, idx
+        jf, jm, ef, ok = self.inputs(proc, idx, rng, shift=self.shape_prior.sample(len(idx), rng))
+        for _ in range(100):  # redraw the (rare, truncation-induced) events failing the re-selection
+            bad = np.flatnonzero(~ok)
+            if bad.size == 0:
+                break
+            idx[bad] = self.draw_indices(proc, bad.size, rng, kl, weights)
+            jf[bad], jm[bad], ef[bad], ok[bad] = self.inputs(proc, idx[bad], rng, shift=self.shape_prior.sample(bad.size, rng))
+        else:
+            raise RuntimeError(f"{proc}: events keep failing the 2b+2tau re-selection")
         return jf, jm, ef, idx
 
     def iter_inputs(self, proc: str, batch_size: int = 8192):
@@ -485,6 +502,25 @@ class EventSource:
         if self.featurizer is None:
             return int(self.pool(self.signal).evt_features.shape[-1])
         return self.featurizer.evt_dim
+
+
+def shape_marginal_split(split: SplitDataset, prior: ShapePrior, seed: int) -> SplitDataset:
+    """Copy of ``split`` in which every event is JES/TES/JER-shifted by one draw from ``prior``.
+
+    The pools are then MC samples of the shape-marginal densities int p(x | psi) pi(psi) dpsi; their
+    invariants and cached features are recomputed with each pool's featurizer. Events failing the
+    2b+2tau re-selection keep zero weight.
+    """
+    rng = np.random.default_rng(seed)
+    pools = {}
+    for name, pool in split.processes.items():
+        ev, ok = pool.events().shifted(*prior.sample(pool.num_events, rng), rng=rng)
+        jf, jm, ef = pool.featurizer(ev)
+        pools[name] = type(pool)(
+            name=name, jet_features=jf, jet_mask=jm, evt_features=ef, raw_jets=ev.raw_jets,
+            weights=pool.weights * ok[:, None], invariants=ev.invariants, featurizer=pool.featurizer,
+        )
+    return type(split)(split_name=split.split_name, processes=pools, backgrounds=split.backgrounds, signal=split.signal)
 
 
 class ProcessSampler:

@@ -49,7 +49,7 @@ import torch.nn.functional as F
 from .config import ModelConfig
 from .data import EventBatch, FeatureStats, SplitDataset, SplitProcessPool
 from .models import PerEventEmbedder
-from .physics import EventSource, hh_reweight_coefficients
+from .physics import EventSource, ShapePrior, hh_reweight_coefficients
 
 HH_BASIS: tuple[str, str, str] = ("HH_kl1", "HH_kl0", "HH_kl2")
 
@@ -122,9 +122,12 @@ class ClassBatcher:
     exact random phi-rotation / eta-flip).
     """
 
-    def __init__(self, split: SplitDataset, augment: bool = False, featurizer: FeatureStats | None = None) -> None:
+    def __init__(
+        self, split: SplitDataset, augment: bool = False, featurizer: FeatureStats | None = None,
+        shape_prior: ShapePrior | None = None,
+    ) -> None:
         self.split = split
-        self.source = EventSource(split, featurizer=featurizer, augment=augment)
+        self.source = EventSource(split, featurizer=featurizer, augment=augment, shape_prior=shape_prior)
         self.classes = class_names(split)
         m, q = _hh_mixture(split.processes[split.signal].weights)
         self._hh_w = m
@@ -175,6 +178,7 @@ def train_ratio_member(
     seed: int = 0,
     max_seconds: float | None = None,
     augment: bool = False,
+    shape_prior: ShapePrior | None = None,
     log: Callable[[str], None] | None = None,
 ) -> tuple[MulticlassRatioNet, dict]:
     """Train one ensemble member; returns the best-validation network and its loss history.
@@ -182,11 +186,12 @@ def train_ratio_member(
     AdamW, linear warmup then cosine decay to lr/50, gradient clipping at 1, early stopping when the
     validation cross-entropy (a fixed equal-prior draw of ``n_val_per_class`` events per class) has
     not improved for ``patience`` epochs. ``augment`` applies the exact phi-rotation / eta-flip
-    (``EventFeaturizer.augment``) to every training event.
+    (``EventFeaturizer.augment``) to every training event; ``shape_prior`` gives every training event
+    a fresh JES/TES/JER shift from the prior (pass a ``shape_marginal_split`` as ``val_split`` then).
     """
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    tb, vb = ClassBatcher(train_split, augment=augment), ClassBatcher(val_split)
+    tb, vb = ClassBatcher(train_split, augment=augment, shape_prior=shape_prior), ClassBatcher(val_split)
     n_c = len(tb.classes)
     n_per = max(batch_size // n_c, 1)
     net = MulticlassRatioNet(tb.source.jet_dim, tb.source.evt_dim, cfg, n_c).to(device)

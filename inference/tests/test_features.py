@@ -185,3 +185,39 @@ def test_process_sampler_augmentation_keeps_event_features() -> None:
         assert hit.size >= 1
         n_new += not any(np.array_equal(cached_jets[h], j) for h in hit)
     assert n_new == ef.shape[0] * ef.shape[1]
+
+
+def test_shape_prior_draws_and_marginal_split() -> None:
+    from pairs_bbtautau.features import ShapePrior
+    from pairs_bbtautau.physics import shape_marginal_split
+
+    splits, fz = _splits("p3", n=500)
+    prior = ShapePrior(0.05, 0.05, 0.0)
+    jes, tes, jer = prior.sample(200_000, np.random.default_rng(0))
+    assert abs(np.log(jes).std() - 0.05) < 1e-3 and abs(np.log(tes).std() - 0.05) < 1e-3 and np.all(jer == 0.0)
+
+    split = splits["test"]
+    marg = shape_marginal_split(split, prior, seed=3)
+    for name, pool in split.processes.items():
+        mp = marg.processes[name]
+        assert mp.featurizer is fz and mp.num_events == pool.num_events
+        np.testing.assert_array_equal(mp.weights, pool.weights)  # every synthetic event passes
+        jf, _, ef = fz(mp.events())
+        np.testing.assert_array_equal(jf, mp.jet_features)  # cached features are of the shifted events
+        np.testing.assert_array_equal(ef, mp.evt_features)
+        r = mp.masses[:, 0] / pool.masses[:, 0]
+        assert 0.01 < np.log(r).std() < 0.2  # masses moved by a few per cent
+    assert shape_marginal_split(split, prior, seed=3).processes["top"].evt_features.tobytes() == marg.processes["top"].evt_features.tobytes()
+
+    src = EventSource(splits["train_s1"], shape_prior=prior)
+    rng = np.random.default_rng(4)
+    jf, jm, ef, idx = src.draw("HH", 3000, rng)
+    pool = splits["train_s1"].processes["HH"]
+    assert np.abs(jf - pool.jet_features[idx]).max() > 0.01  # shifted, not cached
+    # the event features are the masses of the shifted jets: m_bb / m_bb(nominal) = the event's jes
+    m_bb = ef[:, 1] * fz.evt_std[1] + fz.evt_mean[1]
+    ratio = m_bb / pool.masses[idx, 1]
+    assert 0.02 < np.log(ratio).std() < 0.08
+    pt_ratio = np.hypot(jf[..., 3], jf[..., 4]) / np.maximum(np.hypot(pool.jet_features[idx, :, 3], pool.jet_features[idx, :, 4]), 1e-9)
+    b_jet = pool.raw_jets[idx, :, 0] == 1.0
+    np.testing.assert_allclose(np.log(ratio), np.log(pt_ratio[b_jet].reshape(-1, 2)[:, 0]), atol=1e-4)

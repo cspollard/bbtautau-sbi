@@ -297,6 +297,24 @@ def select_2b2tau(raw_jets: np.ndarray, jet_mask: np.ndarray) -> tuple[np.ndarra
     return is_b, is_tau, (is_b.sum(axis=1) == 2) & (is_tau.sum(axis=1) == 2)
 
 
+@dataclass(frozen=True)
+class ShapePrior:
+    """Prior of the JES / TES / JER shape nuisances (as ``physics.CombinedNormAndShapeNuisanceModel``):
+    jes = exp(jes_sigma z1), tes = exp(tes_sigma z2), jer width = jer_sigma |z3|, z ~ N(0, 1)."""
+
+    jes_sigma: float = 0.03
+    tes_sigma: float = 0.03
+    jer_sigma: float = 0.05
+
+    def sample(self, n: int, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(jes, tes, jer) per event, each (n,) float64."""
+        z = rng.normal(size=(3, n))
+        return np.exp(self.jes_sigma * z[0]), np.exp(self.tes_sigma * z[1]), self.jer_sigma * np.abs(z[2])
+
+    def to_dict(self) -> dict[str, float]:
+        return {"jes_sigma": self.jes_sigma, "tes_sigma": self.tes_sigma, "jer_sigma": self.jer_sigma}
+
+
 @dataclass
 class EventBatch:
     """Raw description of n selected events (see module docstring)."""
