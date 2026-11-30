@@ -30,7 +30,7 @@ pools (default 35/25/20/20, ``DataConfig.split_seed``) and weights are multiplie
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +42,7 @@ from .features import (  # noqa: F401  (re-exported for compatibility)
     FEATURE_MODES,
     JET_FEATURE_NAMES,
     JET_FEATURE_NAMES_P3,
+    DetectorResponse,
     EventBatch,
     EventFeaturizer,
     FeatureStats,
@@ -407,13 +408,21 @@ def build_splits(
         split_indices["val"][name] = perm[n_s1 + n_s3 : n_s1 + n_s3 + n_val]
         split_indices["test"][name] = perm[n_s1 + n_s3 + n_val :]
 
+    response = DetectorResponse() if cfg.detector_smearing else None
+    if response is not None:  # one fixed reconstructed-level realisation per event, before splitting
+        smeared = {}
+        for name, proc in processes.items():
+            ev, ok = response.apply(EventBatch(proc.raw_jets, proc.jet_mask, proc.evt_invariants), response.rng_for(name))
+            smeared[name] = replace(proc, raw_jets=ev.raw_jets, evt_invariants=ev.invariants, weights=proc.weights * ok[:, None])
+        processes = smeared
+
     # Fit the featurizer strictly on training pools (train_s1 + train_s3)
     train = EventBatch.concat([
         EventBatch(proc.raw_jets[idx], proc.jet_mask[idx], proc.evt_invariants[idx])
         for name, proc in processes.items()
         for idx in [np.concatenate([split_indices["train_s1"][name], split_indices["train_s3"][name]])]
     ])
-    stats = EventFeaturizer.fit(train, cfg.input_features)
+    stats = EventFeaturizer.fit(train, cfg.input_features, response=response)
     del train
 
     splits: dict[str, SplitDataset] = {}

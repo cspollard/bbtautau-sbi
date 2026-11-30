@@ -88,6 +88,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-boot", type=int, default=100)
     p.add_argument("--closure-max-bkg-rel-err", type=float, default=0.2,
                    help="Merge closure bins until the reweighted background prediction has relative MC error <= this (<= 0: no merging).")
+    p.add_argument("--detector-smearing", action="store_true",
+                   help="Smear every event once with the fixed features.DetectorResponse (visible jet / tau-jet momentum "
+                        "resolution) before splitting; recorded in the ensemble's featurizer.")
     p.add_argument("--input-features", default="p3", choices=["p3", "legacy"],
                    help="p3: per-jet tag bits + whitened (px, py, pz), per-event (m_bbtt, m_bb, m_tt) only. legacy: the old engineered features.")
     return p.parse_args()
@@ -104,6 +107,7 @@ def main() -> None:
     device = resolve_device(args.device)
     cfg = PairsConfig.load_json(args.config_dir / "checkpoints" / "config.json")
     cfg.data.input_features = args.input_features
+    cfg.data.detector_smearing = args.detector_smearing
     out = args.out_dir
     (out / "members").mkdir(parents=True, exist_ok=True)
     steps = set(args.steps.split(","))
@@ -128,6 +132,7 @@ def main() -> None:
     hh_y, bkg_y = class_yields(tr, cfg.data.hh_k_factor)
     kl_prior = (float(cfg.prior.kl_min), float(cfg.prior.kl_max))
     est = RatioEstimator(classes, hh_y, bkg_y, kl_prior=kl_prior, log_sigmas=dict(cfg.nuisance.log_sigmas))
+    log(f"[ref] detector response: {fstats.response}")
     log(f"[ref] input features: {fstats.mode}; kl prior U{kl_prior}; rate prior log-sigmas {cfg.nuisance.log_sigmas}")
     jdim, edim = fstats.jet_dim, fstats.evt_dim
     log(f"[ref] classes={classes} hh_yields={np.round(hh_y, 3).tolist()} bkg_yields={ {k: round(v, 2) for k, v in bkg_y.items()} }")
@@ -193,7 +198,8 @@ def main() -> None:
     ens.meta = {"config_dir": str(args.config_dir), "n_members": len(members), "calibration_mode": best_mode,
                 "train_split": "train_s1", "augment": not args.no_augment,
                 "shape_prior": None if shape_prior is None else shape_prior.to_dict(), "weight_decay": args.weight_decay, "early_stop_split": "val", "calib_split": "train_s3", "hh_k_factor": cfg.data.hh_k_factor,
-                "input_features": fstats.mode, "kl_prior": list(kl_prior), "log_sigmas": dict(cfg.nuisance.log_sigmas),
+                "input_features": fstats.mode,
+                "detector_response": None if fstats.response is None else fstats.response.to_dict(), "kl_prior": list(kl_prior), "log_sigmas": dict(cfg.nuisance.log_sigmas),
                 "seeds": [args.seed + k for k in range(len(members))]}
     ens.save(out / "reference_ratio.pt")
     log(f"[ref] calibration: chosen {best_mode}; T={1 / cals['temp_bias'].A[0, 0]:.4f} b={np.round(cals['temp_bias'].b, 4).tolist()}")

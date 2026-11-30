@@ -120,3 +120,21 @@ uv run python run_reference_ratio.py --device mps --config-dir outputs/mu15_lr3 
 ```
 
 Each step resumes from what is already in `--out-dir`. Peak RSS is about 6 GB.
+
+### Detector response
+
+The MC jets are particle level. `--detector-smearing` builds the splits with
+`DataConfig.detector_smearing = True`: every event's visible jet and tau-jet 3-momenta are scaled
+once by the fixed Gaussian response `features.DetectorResponse` (σ/pT = N/pT ⊕ S/√pT ⊕ C; jets
+N = 3 GeV, S = 0.8, C = 0.05; tau jets N = 0, S = 0.6, C = 0.04), before splitting. It is not a
+nuisance; with `--shape-marginal` the JES/TES/JER prior acts on top of the smeared events. The
+response is stored in the ensemble's featurizer, so the ensemble refuses to score pools built
+without it: consumers must build their splits with the same `detector_smearing` setting.
+`plot_reference_calibration.py --ensembles DIR...` plots SM closure, sum rules and member spread
+for ensembles sharing one response.
+
+```bash
+uv run python run_reference_ratio.py --device mps --detector-smearing --out-dir outputs/reference_ratio_p3_smeared_nominal
+uv run python run_reference_ratio.py --device mps --detector-smearing --shape-marginal --out-dir outputs/reference_ratio_p3_smeared_marginal
+uv run python plot_reference_calibration.py --ensembles outputs/reference_ratio_p3_smeared_nominal outputs/reference_ratio_p3_smeared_marginal --out outputs/reference_calibration_smeared
+```

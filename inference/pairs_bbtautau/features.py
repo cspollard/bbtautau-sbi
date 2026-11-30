@@ -19,6 +19,17 @@ Input modes (``FEATURE_MODES``):
     px/100, py/100, pz/100; per event the 16 invariants (``EVENT_FEATURE_NAMES``); per-column mean/std.
 Tag columns are never shifted or scaled. Masked (padding) jets are exactly zero in both modes.
 
+Detector response (optional, ``DetectorResponse``): the MC jets are particle level. With
+``DataConfig.detector_smearing`` every jet's visible 3-momentum is scaled once by a fixed Gaussian
+response, 1 + sigma(pT) z, sigma/pT = N/pT (+) S/sqrt(pT) (+) C with separate jet and tau-jet
+parameters, directions and tags unchanged, the invariants recomputed. It is drawn once per event
+(seeded by the response seed and the process name) before splitting, so every split, cached feature
+and nuisance shift sees the same reconstructed-level event. The featurizer records the response
+(``EventFeaturizer.response``) and refuses to rebuild features from pools made with another one.
+It is not a nuisance: JES / TES / JER (``EventBatch.shifted``) are applied on top, if at all.
+Limitations: the pT > 20 GeV jet threshold is not re-applied (jets below it at particle level were
+never stored, so migration into the selection cannot be modelled either), and tags are unchanged.
+
 Exactness: for unshifted events the features rebuilt from an ``EventBatch`` equal the cached pool
 features (tested). After a shape shift the invariants are recomputed from the stored, truncated
 jets: n_jets is kept from the selection (shifts do not change it), H_T misses jets beyond
@@ -28,7 +39,8 @@ re-selection (they are dropped with zero acceptance).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import zlib
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -315,6 +327,58 @@ class ShapePrior:
         return {"jes_sigma": self.jes_sigma, "tes_sigma": self.tes_sigma, "jer_sigma": self.jer_sigma}
 
 
+@dataclass(frozen=True)
+class DetectorResponse:
+    """Fixed Gaussian momentum response of the visible jets (see module docstring).
+
+    sigma/pT = sqrt((N/pT)^2 + S^2/pT + C^2), pT in GeV; ``jet_*`` for all non-tau jets (b-tagged
+    and others), ``tau_*`` for tau-tagged non-b jets (visible hadronic tau). Defaults are roughly
+    ATLAS-like: jets 14% at 50 GeV, 10% at 100 GeV; tau jets 12% at 30 GeV, 7% at 100 GeV.
+    """
+
+    jet_noise: float = 3.0  # GeV
+    jet_stochastic: float = 0.8  # sqrt(GeV)
+    jet_constant: float = 0.05
+    tau_noise: float = 0.0
+    tau_stochastic: float = 0.6
+    tau_constant: float = 0.04
+    seed: int = 20261130
+
+    def resolution(self, pt: np.ndarray, is_tau: np.ndarray) -> np.ndarray:
+        """Relative pT resolution sigma/pT per jet."""
+        pt = np.maximum(np.asarray(pt, dtype=np.float64), 1.0)
+        n = np.where(is_tau, self.tau_noise, self.jet_noise)
+        st = np.where(is_tau, self.tau_stochastic, self.jet_stochastic)
+        c = np.where(is_tau, self.tau_constant, self.jet_constant)
+        return np.sqrt((n / pt) ** 2 + st**2 / pt + c**2)
+
+    def smear_jets(self, raw_jets: np.ndarray, jet_mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Smeared copy of (n, J, 6) raw jets: 3-momentum times max(0.01, 1 + sigma z); padding stays 0."""
+        is_b = jet_mask & (raw_jets[..., 0] == 1.0)
+        is_tau = jet_mask & (raw_jets[..., 2] == 1.0) & (~is_b)
+        pt = np.hypot(raw_jets[..., 3].astype(np.float64), raw_jets[..., 4].astype(np.float64))
+        z = rng.normal(size=pt.shape)
+        f = np.maximum(0.01, 1.0 + self.resolution(pt, is_tau) * z) * jet_mask
+        out = raw_jets.copy()
+        out[..., 3:6] = (raw_jets[..., 3:6].astype(np.float64) * f[..., None]).astype(raw_jets.dtype)
+        return out
+
+    def apply(self, batch: "EventBatch", rng: np.random.Generator) -> tuple["EventBatch", np.ndarray]:
+        """Reconstructed-level events (invariants recomputed) and their 2b+2tau re-selection flag."""
+        return batch.with_jets(self.smear_jets(batch.raw_jets, batch.jet_mask, rng))
+
+    def rng_for(self, process: str) -> np.random.Generator:
+        """Deterministic generator for one process's events (fixed response realisation)."""
+        return np.random.default_rng([self.seed, zlib.crc32(process.encode())])
+
+    def to_dict(self) -> dict[str, float]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "DetectorResponse | None":
+        return None if d is None else cls(**d)
+
+
 @dataclass
 class EventBatch:
     """Raw description of n selected events (see module docstring)."""
@@ -367,8 +431,12 @@ class EventBatch:
     ) -> tuple["EventBatch", np.ndarray]:
         """JES/TES/JER-shifted events (per-event or scalar factors) and their re-selection flag."""
         raw = apply_shape_nuisance_to_raw_jets(self.raw_jets, self.jet_mask, jes_scale, tes_scale, jer_sigma, rng=rng)
+        return self.with_jets(raw)
+
+    def with_jets(self, raw_jets: np.ndarray) -> tuple["EventBatch", np.ndarray]:
+        """These events with modified jet momenta (same mask and n_jets); invariants recomputed."""
         n_jets = np.rint(self.invariants[:, EVENT_FEATURE_NAMES.index("n_jets_scaled")] * 5.0).astype(np.int64)
-        return EventBatch.from_jets(raw, self.jet_mask, n_jets)
+        return EventBatch.from_jets(raw_jets, self.jet_mask, n_jets)
 
 
 @dataclass
@@ -380,18 +448,23 @@ class EventFeaturizer:
     evt_mean: np.ndarray  # (F_evt,) float32
     evt_std: np.ndarray  # (F_evt,) float32
     mode: str = "legacy"
+    response: DetectorResponse | None = None  # detector response the events were smeared with
 
     # ---- construction / persistence -------------------------------------------------------------
     @classmethod
-    def fit(cls, events: EventBatch, mode: str = "p3") -> "EventFeaturizer":
-        """Fit the standardisation on ``events`` (unmasked jets, all events)."""
+    def fit(cls, events: EventBatch, mode: str = "p3", response: DetectorResponse | None = None) -> "EventFeaturizer":
+        """Fit the standardisation on ``events`` (unmasked jets, all events), already smeared with
+        ``response`` if one is given (it is recorded, not applied)."""
         jf = raw_jet_features(events.raw_jets, events.jet_mask, mode)
-        return fit_feature_stats(jf[events.jet_mask], raw_event_features(events.invariants, mode), mode)
+        fz = fit_feature_stats(jf[events.jet_mask], raw_event_features(events.invariants, mode), mode)
+        fz.response = response
+        return fz
 
     def to_dict(self) -> dict[str, Any]:
         """Plain dict of the four arrays and the mode (for checkpointing)."""
         return {"jet_mean": self.jet_mean, "jet_std": self.jet_std, "evt_mean": self.evt_mean,
-                "evt_std": self.evt_std, "mode": self.mode}
+                "evt_std": self.evt_std, "mode": self.mode,
+                "response": None if self.response is None else self.response.to_dict()}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "EventFeaturizer":
@@ -402,6 +475,7 @@ class EventFeaturizer:
             evt_mean=np.asarray(d["evt_mean"], dtype=np.float32),
             evt_std=np.asarray(d["evt_std"], dtype=np.float32),
             mode=str(d.get("mode", "legacy")),
+            response=DetectorResponse.from_dict(d.get("response")),
         )
 
     def same_as(self, other: "EventFeaturizer | None") -> bool:
@@ -410,7 +484,7 @@ class EventFeaturizer:
             return False
         if other is self:
             return True
-        return self.mode == other.mode and all(
+        return self.mode == other.mode and self.response == other.response and all(
             np.array_equal(getattr(self, k), getattr(other, k)) for k in ("jet_mean", "jet_std", "evt_mean", "evt_std")
         )
 
@@ -452,6 +526,11 @@ class EventFeaturizer:
             return jf, jm, ef
         if pool.invariants is None:
             raise ValueError(f"pool {pool.name!r} has no raw invariants and was built with another featurizer")
+        if pool.featurizer is not None and pool.featurizer.response != self.response:
+            raise ValueError(
+                f"pool {pool.name!r} events were built with detector response {pool.featurizer.response}, this "
+                f"featurizer expects {self.response}; rebuild the splits with the matching DataConfig.detector_smearing"
+            )
         return self(pool.events(sel), augment_rng)
 
     # ---- exact symmetry augmentation ----------------------------------------------------------------

@@ -9,6 +9,7 @@ from pairs_bbtautau.config import DataConfig
 from pairs_bbtautau.data import ProcessData, build_splits
 from pairs_bbtautau.features import (
     EVENT_FEATURE_NAMES,
+    DetectorResponse,
     EventBatch,
     EventFeaturizer,
     compute_event_invariants,
@@ -43,14 +44,15 @@ def _events(rng: np.random.Generator, n: int, extra_max: int = 3, mass_shift: fl
     return ProcessData("x", raw, mask, inv, np.ones((n, 1)), n, n)
 
 
-def _splits(mode: str, seed: int = 0, n: int = 1500):
+def _splits(mode: str, seed: int = 0, n: int = 1500, smear: bool = False):
     rng = np.random.default_rng(seed)
     top = _events(rng, n)
     top.name, top.weights = "top", rng.uniform(0.5, 1.5, (n, 1))
     hh = _events(rng, n, mass_shift=0.3)
     hh.name = "HH"
     hh.weights = np.abs(rng.normal(1.0, 0.3, (n, 3)))
-    cfg = DataConfig(backgrounds=("top",), signal="HH", lumi_pb_inv=1.0, max_jets=J, input_features=mode)
+    cfg = DataConfig(backgrounds=("top",), signal="HH", lumi_pb_inv=1.0, max_jets=J, input_features=mode,
+                     detector_smearing=smear)
     return build_splits({"top": top, "HH": hh}, cfg)
 
 
@@ -221,3 +223,50 @@ def test_shape_prior_draws_and_marginal_split() -> None:
     pt_ratio = np.hypot(jf[..., 3], jf[..., 4]) / np.maximum(np.hypot(pool.jet_features[idx, :, 3], pool.jet_features[idx, :, 4]), 1e-9)
     b_jet = pool.raw_jets[idx, :, 0] == 1.0
     np.testing.assert_allclose(np.log(ratio), np.log(pt_ratio[b_jet].reshape(-1, 2)[:, 0]), atol=1e-4)
+
+
+def test_detector_response_resolution_and_smearing() -> None:
+    r = DetectorResponse()
+    res = r.resolution(np.array([50.0, 100.0, 30.0, 100.0]), np.array([False, False, True, True]))
+    assert np.allclose(res, [0.137, 0.099, 0.117, 0.072], atol=2e-3)
+    ev = _events(np.random.default_rng(3), 4000)
+    batch = EventBatch(ev.raw_jets, ev.jet_mask, ev.evt_invariants)
+    sm, ok = r.apply(batch, r.rng_for("HH"))
+    assert ok.all()
+    # tags, mask and directions unchanged; padding zero; momenta changed
+    assert np.array_equal(sm.raw_jets[..., :3], batch.raw_jets[..., :3]) and np.array_equal(sm.jet_mask, batch.jet_mask)
+    assert np.all(sm.raw_jets[~batch.jet_mask] == 0.0)
+    m = batch.jet_mask
+    u0 = batch.raw_jets[..., 3:6][m] / np.linalg.norm(batch.raw_jets[..., 3:6][m], axis=-1, keepdims=True)
+    u1 = sm.raw_jets[..., 3:6][m] / np.linalg.norm(sm.raw_jets[..., 3:6][m], axis=-1, keepdims=True)
+    assert np.allclose(u0, u1, atol=1e-5)
+    # per-jet relative pT spread matches the resolution
+    pt0, pt1 = (np.hypot(b.raw_jets[..., 3], b.raw_jets[..., 4])[m] for b in (batch, sm))
+    is_tau = (batch.raw_jets[..., 2] == 1.0)[m]
+    pull = (pt1 / pt0 - 1.0) / r.resolution(pt0, is_tau)
+    assert abs(pull.mean()) < 0.03 and abs(pull.std() - 1.0) < 0.03
+    # invariants recomputed consistently; deterministic per process; n_jets kept
+    ref, _ = EventBatch.from_jets(sm.raw_jets, sm.jet_mask, np.rint(batch.invariants[:, 11] * 5.0))
+    assert np.allclose(ref.invariants, sm.invariants)
+    assert np.array_equal(r.apply(batch, r.rng_for("HH"))[0].raw_jets, sm.raw_jets)
+    assert not np.array_equal(r.apply(batch, r.rng_for("top"))[0].raw_jets, sm.raw_jets)
+    assert DetectorResponse.from_dict(r.to_dict()) == r and DetectorResponse.from_dict(None) is None
+
+
+def test_detector_smearing_in_splits_and_featurizer() -> None:
+    plain, fz0 = _splits("p3")
+    smeared, fz1 = _splits("p3", smear=True)
+    assert fz0.response is None and fz1.response == DetectorResponse()
+    assert not fz1.same_as(fz0) and fz1.same_as(EventFeaturizer.from_dict(fz1.to_dict()))
+    p0, p1 = plain["test"].processes["HH"], smeared["test"].processes["HH"]
+    # same events (same split permutation), smeared momenta; cached features = featurizer(events)
+    assert np.array_equal(p0.raw_jets[..., :3], p1.raw_jets[..., :3])
+    assert not np.allclose(p0.raw_jets[..., 3:], p1.raw_jets[..., 3:])
+    jf, _, ef = fz1(p1.events())
+    assert np.allclose(jf, p1.jet_features) and np.allclose(ef, p1.evt_features)
+    assert np.allclose(fz1.pool_inputs(p1)[0], p1.jet_features)
+    # rebuilding inputs from pools made with another response is refused
+    with pytest.raises(ValueError, match="detector response"):
+        fz1.pool_inputs(p0)
+    with pytest.raises(ValueError, match="detector response"):
+        fz0.pool_inputs(p1)

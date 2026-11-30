@@ -66,6 +66,8 @@ class DataConfig:
     per-event inputs: ``p3`` (default) is the tag bits and whitened (px, py, pz) per jet plus the
     invariant masses m_bbtt, m_bb, m_tt; ``legacy`` is the earlier 11 per-jet kinematic features and
     16 hand-built event invariants (configs saved before this option existed load as ``legacy``).
+    ``detector_smearing`` applies the fixed ``features.DetectorResponse`` (Gaussian visible-momentum
+    resolution for jets and tau jets) to every event before splitting; it is not a nuisance.
     """
 
     data_dir: Path = DEFAULT_INFERENCE_DIR
@@ -83,6 +85,7 @@ class DataConfig:
     backgrounds: tuple[str, ...] = ("top", "ZH", "higgs", "DYbb")
     signal: str = "HH"
     input_features: str = "p3"
+    detector_smearing: bool = False
 
     def validate(self) -> None:
         """Check split fractions sum to 1, lumi > 0 and max_jets >= 4 (needed for the 2b+2tau selection)."""
