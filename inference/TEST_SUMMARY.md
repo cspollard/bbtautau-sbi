@@ -14,4 +14,4 @@ The test names describe what each checks; list them with `uv run pytest --collec
 - **Models:** rational-quadratic spline invertibility and Jacobians, permutation invariance and the N=0 edge case, logit-mu and uniform-base flow heads (bounds, normalisation, checkpoint round-trip).
 - **Stages and benchmarks:** an end-to-end Stage 1 -> 3 -> evaluation smoke run, importance-weighted and custom-importance-sampler Stage 1, rate-only / binned / NRE-oracle baselines, the binned-classifier nuisance model, and Z0 calibration with upper limits.
 
-Past-run configurations and numbers formerly listed here are in `../FINDINGS.md` ("Earlier results").
+Past-run configurations and numbers formerly listed here are in [`../findings/archive-earlier-results.md`](../findings/archive-earlier-results.md).

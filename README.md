@@ -2,7 +2,7 @@
 
 Simulation-based inference (SBI) over event ensembles in a relevant particle-physics setup: joint Bayesian inference of the di-Higgs signal strength $\mu_{HH}$ and the Higgs self-coupling modifier $\kappa_\lambda$ from $HH \to b\bar{b}\tau^+\tau^-$ events, using the PAIRS framework ([arXiv:2605.07972](https://arxiv.org/abs/2605.07972)).
 
-> **Results so far:** see [`FINDINGS.md`](FINDINGS.md). It covers the Stage 1 embedding against the classifier statistic, PAIRS against a binned classifier fit, and the settings behind each number.
+> **Results so far:** see [`FINDINGSSUMMARY.md`](FINDINGSSUMMARY.md), which links to the individual findings in [`findings/`](findings/). They cover the Stage 1 embedding against the classifier statistic, PAIRS against a binned classifier fit, and the settings behind each number.
 
 ## Layout
 

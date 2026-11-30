@@ -18,23 +18,14 @@ TODOs
   momenta may need a log/signed-log transform before whitening; `n_jets` beyond
   `max_jets` is currently passed via the invariants and would be lost; the
   JES/TES/JER shape nuisances act on (px, py, pz) directly, so they keep working
-- speed up Stage 3 on-the-fly sampling (`VectorizedAggregateSampler.sample_batch` in
-  `physics.py`). At production settings an epoch takes ~36 s, almost all of it spent
-  building aggregates. Each batch draws one Poisson count per pool event per set
-  (256 × ~6e5, ×2 with MC bootstrap), then does a 256 × 6e5 × 256 matmul, so the batch is
-  now chunked into 32-set pieces to avoid the macOS MPS "Impacting Interactivity" kill.
-  Options: (a) sparse sampling, i.e. draw each process's total count and then gather that
-  many events (~8× less work at N ≈ 7.7e4); (b) vectorise the per-set Python loop over
-  nuisance rate multipliers; (c) fewer on-the-fly batches per epoch, mixed with cached
-  sets. Time sampling against the training step first.
-- test whether the widened Stage 1 μ range costs discovery power. In `outputs/prod_s23`, PAIRS
-  reaches Z0 ≈ 1.08 at the SM against ≈ 2.0 for the binned classifier fit, matching the
-  linear probe and S_raw = Σ ln(1+p_s/p_b) (≈ 0.93) rather than the yield-weighted S (1.56).
-  See FINDINGS.md. Hypothesis: with `--stage1-mu-max 150`, the embedding learns the per-event
-  function that is optimal at large s/b, and mean pooling cannot re-weight events for μ ≈ 1.
-  Retrain Stage 1 with a μ range closer to the target prior (e.g. 10–30, possibly with
-  classifier IS for signal content), then rerun `--stage from_stage2` and
-  `run_z0_comparison.py`. Also try a larger ℓ.
+- [x] speed up Stage 3 on-the-fly sampling (`VectorizedAggregateSampler.sample_batch` in
+  `physics.py`): split-K sampler matmul, exact analytic HH sampler and vectorised rate
+  multipliers (commits 632d88b, 7a99e04)
+- [x] test whether the widened Stage 1 μ range costs discovery power. Not supported at 60 epochs
+  (`mu30`); the embedding gap closed with longer, larger-batch Stage 1 training at μ ≤ 15
+  (`mu15_long`). See [FINDINGSSUMMARY.md](FINDINGSSUMMARY.md)
+- separate μ range from training length in Stage 1: `mu15_long` changed both at once. Run
+  μ ≤ 30 (or ≤ 150) at 120 epochs, batch 2048, and compare `lin_emb` and PAIRS Z0
 - establish the κλ case for PAIRS. The per-event sufficient statistic for (μ, κλ) is
   ~3-dimensional: p_s(x|κλ) = Σ_j c_j(κλ) f_j(x) over the κλ = 1, 0, 2 basis, so at small
   s/b the set statistic is Σ_i f_j(x_i)/b(x_i) for each j. A nominal 1D classifier keeps only one
@@ -44,7 +35,8 @@ TODOs
   coverage at the SM, near the interference minimum (κλ ≈ 2.4) and on both sides of the
   yield degeneracy. κλ marginal coverage is currently the weak spot (ACAUC 0.048 against
   0.017 for μ in `outputs/prod_s23`).
-- extend the Z0 comparison beyond the single SM point. Every Z0 so far (`run_z0_comparison.py`,
+- [x] extend the Z0 comparison beyond the single SM point (done in `run_z0_map.py`, see
+  [findings/2026-11-30-z0-map.md](findings/2026-11-30-z0-map.md); the worst-case-p calibration is not done). Every Z0 so far (`run_z0_comparison.py`,
   `run_probe_sufficiency.py`) is the median significance at true (μ, κλ) = (1, 1) and one
   fixed nuisance point. That favours statistics tuned to the SM: the simple SM-vs-background
   ratio is Neyman–Pearson optimal there, and `lin_emb`/`lin_counts` are fitted on SM vs

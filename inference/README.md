@@ -34,7 +34,7 @@ uv run python run_pipeline.py --stage all \
   --output-dir outputs/norm_k3_l256_mu150_clf_is_n2_95
 ```
 
-The defaults of `run_pipeline.py` are not representative of this setting (see [`../FINDINGS.md`](../FINDINGS.md)).
+The defaults of `run_pipeline.py` are not representative of this setting (see [`../FINDINGSSUMMARY.md`](../FINDINGSSUMMARY.md)).
 
 ## Scripts
 
@@ -59,4 +59,4 @@ The defaults of `run_pipeline.py` are not representative of this setting (see [`
 | `benchmarks.py` | Reference posteriors, nominal classifier, binned-classifier likelihood |
 | `plotting.py` | Diagnostic figures |
 
-Design notes: [`WeightedPAIRS.md`](WeightedPAIRS.md) (importance-weighted Stage 1, MC-stat bootstrap), [`../Importance.md`](../Importance.md), [`../MCPlan.md`](../MCPlan.md), [`../TODO.md`](../TODO.md). Past-run numbers: [`../FINDINGS.md`](../FINDINGS.md).
+Design notes: [`WeightedPAIRS.md`](WeightedPAIRS.md) (importance-weighted Stage 1, MC-stat bootstrap), [`../Importance.md`](../Importance.md), [`../MCPlan.md`](../MCPlan.md), [`../TODO.md`](../TODO.md). Results: [`../FINDINGSSUMMARY.md`](../FINDINGSSUMMARY.md).
