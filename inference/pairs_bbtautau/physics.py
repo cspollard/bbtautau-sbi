@@ -533,8 +533,17 @@ class ProcessSampler:
         hh_k_factor: multiplies the HH weights.
         feature_stats: featurizer for the inputs (default: the split's own, see ``EventSource``).
         event_scores: optional per-event importance scores (see ``EventImportanceSampler``).
-        is_mix: fraction a of the defensive proposal q = (1 - a) p + a q_score drawn from the
-            score-tilted part (only with ``event_scores``; 0 <= a < 1).
+        is_mix: fraction a of the defensive proposal drawn from the score-tilted part(s) (only with
+            ``event_scores``; 0 <= a < 1). Weights p / q <= 1 / (1 - a).
+        is_mode: how the tilted part is built (only with ``event_scores``).
+            ``"within"``: per process, q = (1 - a) p + a p*score / <score>: every process (HH included) is
+            tilted within itself; process probabilities stay at the true yields.
+            ``"split"``: per slot, q(x) = (1 - a) p(x | theta, psi) + (a/2) HH(x; kl) + (a/2) T(x), with
+            HH(x; kl) the HH events at the set's kl (untilted, by MC weight) and T(x) proportional to
+            w(x) score(x) over all background events together (``score`` must be comparable across the
+            background pools, e.g. p_s/p_b with one global scale). With score = p_s/p_b, T is the
+            background MC reshaped to the signal density. HH slots get weight pi_HH / ((1-a) pi_HH + a/2)
+            (pi_HH = HH share of the expected events), background slots p / ((1-a) p + (a/2) T).
         augment: exact random phi-rotation / eta-flip of every sampled event (training splits only).
 
     All events are gathered and featurised through ``self.source`` (an ``EventSource``).
@@ -552,10 +561,17 @@ class ProcessSampler:
         event_scores: dict[str, np.ndarray] | None = None,
         augment: bool = False,
         is_mix: float = 0.5,
+        is_mode: str = "within",
     ) -> None:
         if not 0.0 <= is_mix < 1.0:
             raise ValueError(f"is_mix must be in [0, 1), got {is_mix}")
+        if is_mode not in ("within", "split"):
+            raise ValueError(f"is_mode must be 'within' or 'split', got {is_mode!r}")
         self.is_mix = float(is_mix)
+        self.is_mode = is_mode
+        self.split_tilt = is_mode == "split" and event_scores is not None
+        if self.split_tilt and not all(b in event_scores for b in split.backgrounds):
+            raise ValueError("is_mode='split' needs event_scores for every background")
         self.split = split
         self.nuisance_model = nuisance_model or StatOnlyNuisanceModel()
         self.hh_k_factor = float(hh_k_factor)
@@ -582,7 +598,7 @@ class ProcessSampler:
             p_b = p_b / p_b_sum if p_b_sum > 0.0 else np.full(len(w), 1.0 / max(len(w), 1), dtype=np.float64)
             if not is_unif:
                 self.bkg_cdfs[b] = np.cumsum(p_b)
-            if event_scores is not None and b in event_scores:
+            if event_scores is not None and b in event_scores and not self.split_tilt:
                 s_b = np.maximum(np.asarray(event_scores[b], dtype=np.float64), 0.0)
                 if s_b.shape != (pool.num_events,):
                     raise ValueError(f"event_scores[{b}] must have shape ({pool.num_events},), got {s_b.shape}")
@@ -592,6 +608,28 @@ class ProcessSampler:
                 q_b = (1.0 - self.is_mix) * p_b + self.is_mix * q_score
                 self.bkg_prop_cdfs[b] = np.cumsum(q_b) / q_b.sum()
                 self.bkg_prop_iw[b] = np.where(q_b > 0.0, p_b / np.maximum(q_b, 1e-12), 0.0)
+
+        # Split mode: one tilted proposal T over all background events, T_i proportional to w_i * score_i.
+        self.split_t: dict[str, np.ndarray] = {}
+        if self.split_tilt:
+            t = {}
+            for b in self.backgrounds:
+                pool = split.processes[b]
+                s_b = np.maximum(np.asarray(event_scores[b], dtype=np.float64), 0.0)
+                if s_b.shape != (pool.num_events,):
+                    raise ValueError(f"event_scores[{b}] must have shape ({pool.num_events},), got {s_b.shape}")
+                t[b] = np.maximum(pool.weights[:, 0].astype(np.float64), 0.0) * s_b
+            z = sum(float(v.sum()) for v in t.values())
+            if not z > 0.0:
+                raise ValueError("is_mode='split': background scores x weights sum to zero")
+            self.split_t = {b: v / z for b, v in t.items()}
+            self._split_cdf = np.cumsum(np.concatenate([self.split_t[b] for b in self.backgrounds]))
+            self._split_cdf /= self._split_cdf[-1]
+            self._split_offsets = np.cumsum([0] + [split.processes[b].num_events for b in self.backgrounds])
+            self._bkg_p = {}
+            for b in self.backgrounds:
+                w = np.maximum(split.processes[b].weights[:, 0].astype(np.float64), 0.0)
+                self._bkg_p[b] = w / w.sum() if w.sum() > 0.0 else np.full(len(w), 1.0 / max(len(w), 1))
 
         sig_pool = split.processes[self.signal]
         self.hh_weights = sig_pool.weights * self.hh_k_factor  # (M_hh, 3) float64: nom, kl0, kl2
@@ -603,7 +641,7 @@ class ProcessSampler:
         self.hh_scores: np.ndarray | None = None
         self.hh_env_prop_cdf: np.ndarray | None = None
         self.hh_env_prop_iw: np.ndarray | None = None
-        if event_scores is not None and self.signal in event_scores:
+        if event_scores is not None and self.signal in event_scores and not self.split_tilt:
             s_hh = np.maximum(np.asarray(event_scores[self.signal], dtype=np.float64), 0.0)
             if s_hh.shape != (sig_pool.num_events,):
                 raise ValueError(f"event_scores[{self.signal}] must have shape ({sig_pool.num_events},), got {s_hh.shape}")
@@ -639,6 +677,40 @@ class ProcessSampler:
         wmin = np.minimum(wmin, a2 * vtx * vtx + a1 * vtx + a0)
         scale = np.maximum(np.abs(b3).max(axis=1), 1e-300)
         self._hh_neg = np.nonzero(wmin < 1e-9 * scale)[0]  # sorted candidate event indices (superset is harmless)
+
+    def proposal_summary(self) -> dict[str, dict[str, float]]:
+        """Per-process diagnostics of the proposal at nominal rates: ``n_eff_events`` = 1 / sum q_i^2 of the
+        within-process event distribution actually drawn (how many distinct events the draws are spread
+        over; flat MC-weight sampling gives the Kish size of the MC weights), and ``tilt_share`` (split mode:
+        share of the tilted background component). The importance-weight bound is 1 / (1 - is_mix)."""
+        out: dict[str, dict[str, float]] = {}
+        a = self.is_mix if self.event_scores is not None else 0.0
+        for b in self.backgrounds:
+            w = np.maximum(self.split.processes[b].weights[:, 0].astype(np.float64), 0.0)
+            p = w / w.sum() if w.sum() > 0 else np.full(len(w), 1.0 / max(len(w), 1))
+            row = {"n_eff_events_flat": float(1.0 / np.sum(p**2))}
+            if self.split_tilt:
+                t = self.split_t[b]
+                share = float(t.sum())
+                row["tilt_share"] = share
+                pi = self.bkg_yields[b] / max(sum(self.bkg_yields.values()), 1e-300)
+                q = (1.0 - a) * pi * p + 0.5 * a * t
+                q = q / q.sum()
+                row["n_eff_events"] = float(1.0 / np.sum(q**2))
+            elif b in self.bkg_prop_cdfs:
+                q = np.diff(np.concatenate([[0.0], self.bkg_prop_cdfs[b]]))
+                row["n_eff_events"] = float(1.0 / np.sum(q**2))
+            out[b] = row
+        w = np.maximum(self.hh_weights[:, 0], 0.0)
+        p = w / w.sum()
+        row = {"n_eff_events_flat": float(1.0 / np.sum(p**2))}
+        if self.hh_scores is not None:
+            q = (1.0 - a) * p + a * p * self.hh_scores / max(float(p @ self.hh_scores), 1e-300)
+            row["n_eff_events"] = float(1.0 / np.sum(q**2))
+        else:
+            row["n_eff_events"] = row["n_eff_events_flat"]
+        out[self.signal] = row
+        return out
 
     def total_bkg_yield(self, psi: dict[str, float] | None = None) -> float:
         """Expected total background events, with the nuisance rate multipliers of ``psi`` applied."""
@@ -853,6 +925,21 @@ class ProcessSampler:
         slot_valid = np.arange(max_n)[None, :] < set_sizes[:, None]
         slot_ratios = np.ones((batch_size, max_n), dtype=np.float64)
 
+        tilt_ev = None
+        if self.split_tilt:
+            # Mixture component per slot: 0 = nominal (process from the yields above), 1 = HH, 2 = tilted bkg
+            a = self.is_mix
+            uc = rng.uniform(0.0, 1.0, size=(batch_size, max_n))
+            comp = np.where(uc < 1.0 - a, 0, np.where(uc < 1.0 - 0.5 * a, 1, 2))
+            proc_ids = np.where(comp == 1, n_procs - 1, proc_ids)
+            g = np.searchsorted(self._split_cdf, rng.uniform(0.0, 1.0, size=(batch_size, max_n)), side="right")
+            g = g.clip(0, self._split_offsets[-1] - 1)
+            tilt_pid = np.searchsorted(self._split_offsets, g, side="right") - 1
+            proc_ids = np.where(comp == 2, tilt_pid, proc_ids)
+            tilt_ev = np.where(comp == 2, g - self._split_offsets[tilt_pid.clip(0, len(self.backgrounds) - 1)], -1)
+            pi_hh = probs[:, -1]
+            hh_ratio = pi_hh / ((1.0 - a) * pi_hh + 0.5 * a)
+
         # Sample background slots in bulk per process
         for pid, b in enumerate(self.backgrounds):
             mask_pb = slot_valid & (proc_ids == pid)
@@ -860,7 +947,15 @@ class ProcessSampler:
             if len(rows) == 0:
                 continue
             pool = self.split.processes[b]
-            if b in self.bkg_prop_cdfs:
+            if tilt_ev is not None:
+                te = tilt_ev[rows, cols]
+                flat = te < 0
+                ev_idx = te.copy()
+                ev_idx[flat] = self._draw_process_indices(b, int(flat.sum()), 1.0, rng)
+                p = probs[rows, pid] * self._bkg_p[b][ev_idx]
+                q = (1.0 - self.is_mix) * p + 0.5 * self.is_mix * self.split_t[b][ev_idx]
+                slot_ratios[rows, cols] = np.where(q > 0.0, p / np.maximum(q, 1e-300), 0.0)
+            elif b in self.bkg_prop_cdfs:
                 ev_idx = np.searchsorted(
                     self.bkg_prop_cdfs[b], rng.uniform(0.0, 1.0, size=len(rows)), side="right"
                 ).clip(0, pool.num_events - 1)
@@ -885,7 +980,7 @@ class ProcessSampler:
             out_jets[hh_rows, hh_cols], out_jmask[hh_rows, hh_cols], out_evts[hh_rows, hh_cols], _ = (
                 self.source.inputs(self.signal, ev_indices, rng)
             )
-            slot_ratios[hh_rows, hh_cols] = hh_iw
+            slot_ratios[hh_rows, hh_cols] = hh_ratio[hh_rows] if tilt_ev is not None else hh_iw
 
         if return_is_weights:
             is_weights = np.prod(slot_ratios, axis=1).astype(np.float32)

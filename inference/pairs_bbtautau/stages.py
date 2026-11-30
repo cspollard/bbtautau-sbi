@@ -201,7 +201,12 @@ def train_stage1(
         event_scores=event_scores,
         augment=tcfg.augment,
         is_mix=tcfg.stage1_is_mix,
+        is_mode=tcfg.stage1_is_mode,
     )
+    if event_scores is not None:
+        for proc, row in train_sampler.proposal_summary().items():
+            print(f"[stage1 IS] {proc:6s} " + "  ".join(f"{k}={v:.4g}" for k, v in row.items()), flush=True)
+        print(f"[stage1 IS] mode={tcfg.stage1_is_mode} mix={tcfg.stage1_is_mix} weight bound {1.0 / (1.0 - tcfg.stage1_is_mix):.3g}", flush=True)
     val_sampler = ProcessSampler(
         val_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats
     )

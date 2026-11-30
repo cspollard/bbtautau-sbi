@@ -121,9 +121,21 @@ mixture q = (1 − a) p + a p·score (`--stage1-is-mix a`, default 0.5) and weig
 With the ratio score the tilted part draws background events with density p_s. The ensemble's
 detector response must match the run's `--detector-smearing`.
 
+`--stage1-is-mode` picks how the tilted part is built:
+- `within` (default): every process, HH included, is tilted within itself; the share of HH slots stays at
+  the true yields. With the ratio score this concentrates HH draws on the few most signal-like events
+  (see [findings/2026-11-30-stage1-reference-is.md](../findings/2026-11-30-stage1-reference-is.md)).
+- `split`: per slot, q = (1 − a) p + (a/2) HH(κλ) + (a/2) T, where HH(κλ) is the untilted HH sample at the
+  set's κλ and T ∝ w · score over all background events together (so with `ratio`, T is the background MC
+  reshaped to p_s). HH slots become frequent without concentrating on a few events. Weights stay ≤ 1/(1 − a);
+  `--stage1-is-mix 0.667` gives equal thirds.
+
+Scores share one global scale across pools, and Stage 1 prints the proposal's effective number of
+distinct events per process (`[stage1 IS]` lines) before training.
+
 ```bash
 uv run python run_pipeline.py --stage stage1 --nuisances norm --k-factor 3.0 --embed-dim 256 --no-stage1-iw \
-  --stage1-reference-is outputs/reference_ratio_p3_smeared_marginal/reference_ratio.pt --stage1-is-mix 0.5 \
+  --stage1-reference-is outputs/reference_ratio_p3_smeared_marginal/reference_ratio.pt --stage1-is-mode split --stage1-is-mix 0.667 \
   --detector-smearing --stage1-n2-frac 0.95 --stage1-mu-max 15 --device mps --output-dir outputs/<run>
 ```
 

@@ -608,8 +608,9 @@ class ReferenceRatioImportanceSampler:
     ("prior", "prior") average both over the ensemble's kl and rate priors, matching Stage 1 training
     over the prior. ``ProcessSampler`` mixes the score-tilted proposal p * score with the nominal p
     (fraction ``is_mix``): with ``ratio`` the tilted part draws background events with the signal-like
-    density p_b * p_s/p_b = p_s on the background MC. Scores are rescaled per pool to weighted mean 1
-    (the proposal is invariant to that), so very large ratios do not overflow.
+    density p_b * p_s/p_b = p_s on the background MC. Scores share one global scale (|w|-weighted mean 1
+    over all background events), so they compare across pools, as ``ProcessSampler(is_mode="split")``
+    needs; the per-process ``"within"`` proposal is invariant to it.
     """
 
     def __init__(self, ensemble: "ReferenceRatioEnsemble", device: torch.device | str,
@@ -629,16 +630,16 @@ class ReferenceRatioImportanceSampler:
                 for p, pool in split.processes.items()}
 
     def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
-        out = {}
-        for p, lr in self.log_ratio_split(split).items():
-            if self.score == "ratio":
-                sc = np.exp(lr - lr.max())
-            else:
-                sc = np.exp(-np.logaddexp(0.0, -lr))
+        lrs = self.log_ratio_split(split)
+        top = max(float(v.max()) for v in lrs.values() if len(v))
+        sc = {p: (np.exp(lr - top) if self.score == "ratio" else np.exp(-np.logaddexp(0.0, -lr))) for p, lr in lrs.items()}
+        # one global scale (|w|-weighted mean 1 over the background events), so scores compare across pools
+        num = den = 0.0
+        for p in split.backgrounds:
             w = np.abs(split.processes[p].weights).max(axis=1)
-            m = float(w @ sc) / max(float(w.sum()), 1e-300)
-            out[p] = sc / m if m > 0 else np.ones_like(sc)
-        return out
+            num, den = num + float(w @ sc[p]), den + float(w.sum())
+        m = num / max(den, 1e-300)
+        return {p: (v / m if m > 0 else np.ones_like(v)) for p, v in sc.items()}
 
 
 # ----------------------------------------------------------------------------------------------------

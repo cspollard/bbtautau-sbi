@@ -885,12 +885,16 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     ris = ReferenceRatioImportanceSampler.load(tmp_path / "ref.pt", "cpu")
     lr, sc = ris.log_ratio_split(tr), ris.score_split(tr)
     post = ReferenceRatioImportanceSampler(ens, "cpu", score="posterior").score_split(tr)
+    wb = {p: np.abs(tr.processes[p].weights).max(axis=1) for p in tr.backgrounds}
+    for v in (sc, post):  # one global scale: |w|-weighted mean 1 over all background events
+        assert np.isclose(sum(wb[p] @ v[p] for p in wb) / sum(w.sum() for w in wb.values()), 1.0)
+    scale = [float(np.median(sc[p] / np.exp(lr[p]))) for p in tr.processes]
     for p, pool in tr.processes.items():
-        w = np.abs(pool.weights).max(axis=1)
         for v in (sc[p], post[p]):
-            assert np.all(v >= 0.0) and np.isclose(w @ v / w.sum(), 1.0)
+            assert np.all(v >= 0.0)
             assert np.all(np.diff(v[np.argsort(lr[p])]) >= -1e-9)  # monotone in ln p_s/p_b
-        np.testing.assert_allclose(sc[p] / sc[p].max(), np.exp(lr[p] - lr[p].max()), rtol=1e-6)
+        np.testing.assert_allclose(sc[p], scale[0] * np.exp(lr[p]), rtol=1e-6)  # same constant for every pool
+    np.testing.assert_allclose(scale, scale[0], rtol=1e-6)
     with pytest.raises(ValueError):
         ReferenceRatioImportanceSampler(ens, "cpu", score="logit")
     cfg.train.stage1_reference_is = str(tmp_path / "ref.pt")
@@ -900,8 +904,61 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     cfg.train.stage1_is_mix = 0.8
     hist_ref = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist_ref["val_nll"]) == 2 and all(np.isfinite(hist_ref["val_nll"]))
+    cfg.train.stage1_is_mode, cfg.train.stage1_is_mix = "split", 2.0 / 3.0
+    hist_split = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    assert len(hist_split["val_nll"]) == 2 and all(np.isfinite(hist_split["val_nll"]))
+    cfg.train.stage1_is_mode, cfg.train.stage1_is_mix = "within", 0.8
     with pytest.raises(ValueError):
         ProcessSampler(splits["train_s1"], event_scores=sc, is_mix=1.0)
+
+
+@pytest.mark.parametrize("is_mix", [0.5, 2.0 / 3.0])
+def test_split_mode_sampler_unbiased(is_mix):
+    """is_mode='split': (1-a) nominal + a/2 untilted HH + a/2 globally tilted background; weighted means match p."""
+    from pairs_bbtautau.physics import hh_reweight_coefficients
+
+    split = _synthetic_small_set_split()
+    for k, p in enumerate(("top", "dy", "HH")):
+        split.processes[p].evt_features[:, 4] = k  # process tag
+    rs = np.random.default_rng(5)
+    scores = {b: np.exp(2.0 * split.processes[b].evt_features[:, 0].astype(np.float64)) for b in split.backgrounds}
+    scores["dy"] *= 3.0  # cross-pool scale matters in split mode
+    ps = ProcessSampler(split, hh_k_factor=3.0, event_scores=scores, is_mix=is_mix, is_mode="split")
+    nom = ProcessSampler(split, hh_k_factor=3.0)
+    assert ps.hh_scores is None and not ps.bkg_prop_cdfs  # HH untilted, no within-process tilt
+
+    n = 200_000
+    theta = np.tile([[0.02, 2.0]], (n, 1))
+    sizes = np.ones(n, dtype=np.int64)
+    _, _, ef, iw = ps.sample_small_sets_batch(theta, sizes, rs, return_is_weights=True)
+    ef, iw = ef[:, 0].numpy().astype(np.float64), iw.numpy().astype(np.float64)
+    assert iw.max() <= 1.0 / (1.0 - is_mix) + 1e-6
+
+    # exact expectations under p at theta
+    y = {b: nom.bkg_yields[b] for b in split.backgrounds}
+    y["HH"] = float(nom.hh_expected_yield(0.02, 2.0))
+    tot = sum(y.values())
+    c = np.array(hh_reweight_coefficients(2.0))
+    exp_f, exp_tag = 0.0, {}
+    for k, p in enumerate(("top", "dy", "HH")):
+        pool = split.processes[p]
+        w = np.maximum(pool.weights @ c if p == "HH" else pool.weights[:, 0], 0.0)
+        pi = y[p] / tot
+        exp_f += pi * float(w @ pool.evt_features[:, 0]) / w.sum()
+        exp_tag[k] = pi
+    is_hh = ef[:, 4] == 2
+    assert abs(is_hh.mean() - (0.5 * is_mix + (1 - is_mix) * exp_tag[2])) < 0.01  # HH oversampled as designed
+    assert is_hh.mean() > 10 * exp_tag[2]
+    for k in range(3):
+        assert abs(np.mean(iw * (ef[:, 4] == k)) - exp_tag[k]) < 0.01
+    assert abs(np.mean(iw * ef[:, 0]) - exp_f) < 0.02
+    assert abs(iw.mean() - 1.0) < 0.01
+    summ = ps.proposal_summary()
+    assert set(summ) == {"top", "dy", "HH"} and abs(summ["top"]["tilt_share"] + summ["dy"]["tilt_share"] - 1.0) < 1e-9
+    with pytest.raises(ValueError, match="is_mode"):
+        ProcessSampler(split, event_scores=scores, is_mode="global")
+    with pytest.raises(ValueError, match="every background"):
+        ProcessSampler(split, event_scores={"top": scores["top"]}, is_mode="split")
 
 
 def test_binned_nominal_classifier_non_nominal_nuisance() -> None:

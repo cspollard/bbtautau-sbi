@@ -175,6 +175,9 @@ def parse_args() -> argparse.Namespace:
                    help="Importance score: p_s/p_b (ratio) or p_s/(p_s+p_b) (posterior).")
     p.add_argument("--stage1-is-mix", type=float, default=0.5,
                    help="Fraction of the Stage 1 per-event proposal drawn from the score-tilted density (rest nominal).")
+    p.add_argument("--stage1-is-mode", choices=["within", "split"], default="within",
+                   help="'within': tilt each process within itself (process shares at the true yields); 'split': per slot "
+                        "(1-a) nominal + a/2 untilted HH + a/2 background tilted by the score across all backgrounds.")
     p.add_argument("--detector-smearing", action="store_true",
                    help="Smear every event once with the fixed features.DetectorResponse before splitting.")
 
@@ -280,6 +283,7 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage1_reference_is=args.stage1_reference_is,
             stage1_is_score=args.stage1_is_score,
             stage1_is_mix=args.stage1_is_mix,
+            stage1_is_mode=args.stage1_is_mode,
             stage2_n_train_sets=args.stage2_train_sets,
             stage2_n_val_sets=args.stage2_val_sets,
             stage2_n_test_sets=args.stage2_test_sets,
