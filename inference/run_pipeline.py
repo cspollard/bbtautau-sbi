@@ -164,6 +164,19 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Use a NominalClassifier surrogate as a defensive per-event importance sampler in Stage 1.",
     )
+    p.add_argument(
+        "--stage1-reference-is",
+        type=str,
+        default=None,
+        help="Path to a reference_ratio.pt ensemble: Stage 1 per-event importance sampling with its p_s/p_b "
+        "(kl and rate priors). The ensemble's detector response must match --detector-smearing.",
+    )
+    p.add_argument("--stage1-is-score", choices=["ratio", "posterior"], default="ratio",
+                   help="Importance score: p_s/p_b (ratio) or p_s/(p_s+p_b) (posterior).")
+    p.add_argument("--stage1-is-mix", type=float, default=0.5,
+                   help="Fraction of the Stage 1 per-event proposal drawn from the score-tilted density (rest nominal).")
+    p.add_argument("--detector-smearing", action="store_true",
+                   help="Smear every event once with the fixed features.DetectorResponse before splitting.")
 
     # Stage 2 caching
     p.add_argument("--stage2-train-sets", type=int, default=20_000, help="Cached Stage 2 training datasets.")
@@ -241,6 +254,7 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             lumi_pb_inv=args.lumi,
             hh_k_factor=args.k_factor,
             max_jets=args.max_jets,
+            detector_smearing=args.detector_smearing,
         ),
         model=ModelConfig(
             embed_dim=args.embed_dim,
@@ -263,6 +277,9 @@ def build_config(args: argparse.Namespace) -> PairsConfig:
             stage1_n2_frac=args.stage1_n2_frac,
             stage1_importance_weighted=args.stage1_iw,
             stage1_clf_is=args.stage1_clf_is,
+            stage1_reference_is=args.stage1_reference_is,
+            stage1_is_score=args.stage1_is_score,
+            stage1_is_mix=args.stage1_is_mix,
             stage2_n_train_sets=args.stage2_train_sets,
             stage2_n_val_sets=args.stage2_val_sets,
             stage2_n_test_sets=args.stage2_test_sets,

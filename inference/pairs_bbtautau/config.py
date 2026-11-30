@@ -162,6 +162,13 @@ class TrainConfig:
     stage1_mu_max: float | None = None
     # Per-event defensive importance sampling during Stage 1 (e.g., via NominalClassifier)
     stage1_clf_is: bool = False
+    # Per-event importance sampling from a saved reference ratio ensemble (path to reference_ratio.pt);
+    # score p_s/p_b ("ratio") or p_s/(p_s+p_b) ("posterior") at the kl / rate priors. Excludes stage1_clf_is.
+    stage1_reference_is: str | None = None
+    stage1_is_score: str = "ratio"
+    # Fraction of the defensive proposal q = (1 - a) p + a p*score from the score-tilted part
+    # (clf or reference IS); importance weights are <= 1 / (1 - a).
+    stage1_is_mix: float = 0.5
 
     # Stage 2: Embedding & dataset-level aggregate caching
     stage2_embed_batch_size: int = 2048

@@ -358,8 +358,8 @@ def _synthetic_small_set_split(n_hh=300, negative_events=(3, 41)):
     )
 
 
-@pytest.mark.parametrize("with_scores", [True, False])
-def test_analytic_hh_sampler_matches_cdf_reference_same_seed(with_scores):
+@pytest.mark.parametrize("with_scores,is_mix", [(True, 0.5), (True, 0.8), (False, 0.5)])
+def test_analytic_hh_sampler_matches_cdf_reference_same_seed(with_scores, is_mix):
     """The prefix-sum + binary-search HH sampler picks the same events / IS weights / RNG state as the dense CDF."""
     from pairs_bbtautau.physics import build_nuisance_model
     from pairs_bbtautau.config import NuisanceConfig
@@ -368,7 +368,7 @@ def test_analytic_hh_sampler_matches_cdf_reference_same_seed(with_scores):
     rs = np.random.default_rng(3)
     scores = {n: rs.uniform(0.0, 1.0, p.num_events) for n, p in split.processes.items()} if with_scores else None
     nuis = build_nuisance_model(NuisanceConfig(mode="norm", log_sigmas={"top": 0.5, "dy": 0.5, "HH": 0.06}))
-    ps = ProcessSampler(split, nuisance_model=nuis, hh_k_factor=3.0, event_scores=scores)
+    ps = ProcessSampler(split, nuisance_model=nuis, hh_k_factor=3.0, event_scores=scores, is_mix=is_mix)
     assert len(ps._hh_neg) >= 2  # the negative-weight events are in the candidate set
     prior = UniformPrior2D(PriorConfig(mu_min=0.0, mu_max=150.0, kl_min=-5.0, kl_max=10.0))
     n_hh_slots = 0
@@ -385,6 +385,7 @@ def test_analytic_hh_sampler_matches_cdf_reference_same_seed(with_scores):
         (ref, nxt_ref), (new, nxt_new) = outs
         for a, b in zip(ref, new):
             assert torch.equal(a, b)
+        assert float(ref[3].max()) <= (1.0 / (1.0 - is_mix)) ** 2 + 1e-6  # <= 1/(1-a) per event, N <= 2
         assert nxt_ref == nxt_new  # identical RNG consumption
         n_hh_slots += int((ref[0] != 0).any(dim=(2, 3)).sum())
     assert n_hh_slots > 100
@@ -868,6 +869,39 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     cfg.train.stage1_n2_frac = 0.8
     hist_clf = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
     assert len(hist_clf["val_nll"]) == 2 and all(np.isfinite(hist_clf["val_nll"]))
+
+    # Reference-ensemble IS (saved ensemble path), p_s/p_b and posterior scores, configurable mix
+    from pairs_bbtautau.reference_ratio import (
+        Calibration, MulticlassRatioNet, RatioEstimator, ReferenceRatioEnsemble, ReferenceRatioImportanceSampler,
+    )
+
+    classes = ("HH_kl1", "HH_kl0", "HH_kl2", "top")
+    torch.manual_seed(0)
+    nets = [MulticlassRatioNet(fstats.jet_dim, fstats.evt_dim, mcfg, len(classes)).eval() for _ in range(2)]
+    est = RatioEstimator(classes, np.array([1.0, 1.2, 0.8]), {"top": 50.0}, kl_prior=(-2.0, 4.0), log_sigmas={"top": 0.5})
+    ens = ReferenceRatioEnsemble(mcfg, fstats.jet_dim, fstats.evt_dim, est, nets, Calibration.identity(len(classes)), stats=fstats)
+    ens.save(tmp_path / "ref.pt")
+    tr = splits["train_s1"]
+    ris = ReferenceRatioImportanceSampler.load(tmp_path / "ref.pt", "cpu")
+    lr, sc = ris.log_ratio_split(tr), ris.score_split(tr)
+    post = ReferenceRatioImportanceSampler(ens, "cpu", score="posterior").score_split(tr)
+    for p, pool in tr.processes.items():
+        w = np.abs(pool.weights).max(axis=1)
+        for v in (sc[p], post[p]):
+            assert np.all(v >= 0.0) and np.isclose(w @ v / w.sum(), 1.0)
+            assert np.all(np.diff(v[np.argsort(lr[p])]) >= -1e-9)  # monotone in ln p_s/p_b
+        np.testing.assert_allclose(sc[p] / sc[p].max(), np.exp(lr[p] - lr[p].max()), rtol=1e-6)
+    with pytest.raises(ValueError):
+        ReferenceRatioImportanceSampler(ens, "cpu", score="logit")
+    cfg.train.stage1_reference_is = str(tmp_path / "ref.pt")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    cfg.train.stage1_clf_is = False
+    cfg.train.stage1_is_mix = 0.8
+    hist_ref = train_stage1(model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"))
+    assert len(hist_ref["val_nll"]) == 2 and all(np.isfinite(hist_ref["val_nll"]))
+    with pytest.raises(ValueError):
+        ProcessSampler(splits["train_s1"], event_scores=sc, is_mix=1.0)
 
 
 def test_binned_nominal_classifier_non_nominal_nuisance() -> None:

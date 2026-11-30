@@ -39,7 +39,7 @@ import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -598,6 +598,47 @@ class ReferenceScorer:
         """ln p_s/p_b for raw events (e.g. JES/TES-shifted), featurised with the ensemble's featurizer."""
         logf = self.ens.log_f_events(events, device)
         return self.ens.estimator.log_ps_over_pb(logf, self.kl, self.psi).astype(np.float32)
+
+
+class ReferenceRatioImportanceSampler:
+    """Stage 1 per-event importance scores from a reference ensemble (``physics.EventImportanceSampler``).
+
+    score(x) = p_s/p_b(x) (``score="ratio"``) or p_s/(p_s + p_b)(x) (``"posterior"``), with p_s the HH
+    density at ``kl`` and p_b the background density at rate multipliers ``psi``; the defaults
+    ("prior", "prior") average both over the ensemble's kl and rate priors, matching Stage 1 training
+    over the prior. ``ProcessSampler`` mixes the score-tilted proposal p * score with the nominal p
+    (fraction ``is_mix``): with ``ratio`` the tilted part draws background events with the signal-like
+    density p_b * p_s/p_b = p_s on the background MC. Scores are rescaled per pool to weighted mean 1
+    (the proposal is invariant to that), so very large ratios do not overflow.
+    """
+
+    def __init__(self, ensemble: "ReferenceRatioEnsemble", device: torch.device | str,
+                 kl: float | str = "prior", psi: dict[str, float] | str | None = "prior", score: str = "ratio") -> None:
+        if score not in ("ratio", "posterior"):
+            raise ValueError(f"score must be 'ratio' or 'posterior', got {score!r}")
+        self.ensemble, self.device, self.kl, self.psi, self.score = ensemble, device, kl, psi, score
+
+    @classmethod
+    def load(cls, path: Path, device: torch.device | str, **kw: Any) -> "ReferenceRatioImportanceSampler":
+        return cls(ReferenceRatioEnsemble.load(path, device), device, **kw)
+
+    def log_ratio_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        """Per-pool ln p_s/p_b."""
+        est = self.ensemble.estimator
+        return {p: est.log_ps_over_pb(self.ensemble.log_f_pool(pool, self.device), self.kl, self.psi)
+                for p, pool in split.processes.items()}
+
+    def score_split(self, split: SplitDataset) -> dict[str, np.ndarray]:
+        out = {}
+        for p, lr in self.log_ratio_split(split).items():
+            if self.score == "ratio":
+                sc = np.exp(lr - lr.max())
+            else:
+                sc = np.exp(-np.logaddexp(0.0, -lr))
+            w = np.abs(split.processes[p].weights).max(axis=1)
+            m = float(w @ sc) / max(float(w.sum()), 1e-300)
+            out[p] = sc / m if m > 0 else np.ones_like(sc)
+        return out
 
 
 # ----------------------------------------------------------------------------------------------------

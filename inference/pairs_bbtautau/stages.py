@@ -166,13 +166,22 @@ def train_stage1(
     ``stage1_importance_weighted`` or when per-event importance scores are active. Early stopping
     uses fixed validation sets built from ``val_split``.
 
-    If ``importance_sampler`` is None and ``stage1_clf_is`` is set, a
-    ``NominalClassifierImportanceSampler`` is fitted first. The best checkpoint is saved to
+    If ``importance_sampler`` is None, ``stage1_reference_is`` (a saved reference ratio ensemble,
+    ``ReferenceRatioImportanceSampler``) or ``stage1_clf_is`` (a ``NominalClassifierImportanceSampler``
+    fitted first) provide the per-event scores; ``stage1_is_mix`` sets the tilted fraction. The best checkpoint is saved to
     ``cfg.output_dir/checkpoints/stage1_best.pt`` and loaded back into ``model``.
     Returns the history dict (epoch, train_nll, val_nll, lr, prior_nll).
     """
     nuis = nuisance_model or StatOnlyNuisanceModel()
     tcfg = cfg.train
+    if tcfg.stage1_clf_is and tcfg.stage1_reference_is:
+        raise ValueError("stage1_clf_is and stage1_reference_is are mutually exclusive")
+    if importance_sampler is None and tcfg.stage1_reference_is:
+        from .reference_ratio import ReferenceRatioImportanceSampler
+
+        importance_sampler = ReferenceRatioImportanceSampler.load(
+            Path(tcfg.stage1_reference_is), device, score=tcfg.stage1_is_score
+        )
     if importance_sampler is None and tcfg.stage1_clf_is:
         importance_sampler = NominalClassifierImportanceSampler.fit(
             train_split=train_split,
@@ -191,6 +200,7 @@ def train_stage1(
         feature_stats=feature_stats,
         event_scores=event_scores,
         augment=tcfg.augment,
+        is_mix=tcfg.stage1_is_mix,
     )
     val_sampler = ProcessSampler(
         val_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats

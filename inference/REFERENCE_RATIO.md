@@ -112,6 +112,21 @@ classifier training; without it the legacy classifier is trained as before. The 
 uv run python run_z0_map.py --device mps --output-dir outputs/mu15_lr3 --reference outputs/reference_ratio/reference_ratio.pt
 ```
 
+### Stage 1 importance sampling
+
+`ReferenceRatioImportanceSampler` turns an ensemble into Stage 1 per-event importance scores:
+p_s/p_b (`--stage1-is-score ratio`, default) or p_s/(p_s + p_b) (`posterior`), with s averaged over
+the κλ prior and b over the rate prior. `ProcessSampler` draws each event from the defensive
+mixture q = (1 − a) p + a p·score (`--stage1-is-mix a`, default 0.5) and weights it by p/q ≤ 1/(1 − a).
+With the ratio score the tilted part draws background events with density p_s. The ensemble's
+detector response must match the run's `--detector-smearing`.
+
+```bash
+uv run python run_pipeline.py --stage stage1 --nuisances norm --k-factor 3.0 --embed-dim 256 --no-stage1-iw \
+  --stage1-reference-is outputs/reference_ratio_p3_smeared_marginal/reference_ratio.pt --stage1-is-mix 0.5 \
+  --detector-smearing --stage1-n2-frac 0.95 --stage1-mu-max 15 --device mps --output-dir outputs/<run>
+```
+
 ## Reproduce
 
 ```bash

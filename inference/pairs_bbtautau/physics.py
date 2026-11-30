@@ -337,8 +337,9 @@ class EventImportanceSampler(Protocol):
 
     Implementations return a dict mapping each process name in ``split.processes``
     to a 1D non-negative array of per-event importance scores (one entry per event in the pool);
-    ``ProcessSampler`` turns them into a defensive proposal q = p/2 + q_score/2 with
-    q_score proportional to p * score and corrects with weights p / q. See
+    ``ProcessSampler`` turns them into a defensive proposal q = (1 - a) p + a q_score with
+    q_score proportional to p * score (a = ``is_mix``, default 1/2: half the draws follow the nominal
+    density, half the score-tilted one) and corrects with weights p / q <= 1 / (1 - a). See
     ``benchmarks.NominalClassifierImportanceSampler`` and ../Importance.md.
     """
 
@@ -532,6 +533,8 @@ class ProcessSampler:
         hh_k_factor: multiplies the HH weights.
         feature_stats: featurizer for the inputs (default: the split's own, see ``EventSource``).
         event_scores: optional per-event importance scores (see ``EventImportanceSampler``).
+        is_mix: fraction a of the defensive proposal q = (1 - a) p + a q_score drawn from the
+            score-tilted part (only with ``event_scores``; 0 <= a < 1).
         augment: exact random phi-rotation / eta-flip of every sampled event (training splits only).
 
     All events are gathered and featurised through ``self.source`` (an ``EventSource``).
@@ -548,7 +551,11 @@ class ProcessSampler:
         feature_stats: FeatureStats | None = None,
         event_scores: dict[str, np.ndarray] | None = None,
         augment: bool = False,
+        is_mix: float = 0.5,
     ) -> None:
+        if not 0.0 <= is_mix < 1.0:
+            raise ValueError(f"is_mix must be in [0, 1), got {is_mix}")
+        self.is_mix = float(is_mix)
         self.split = split
         self.nuisance_model = nuisance_model or StatOnlyNuisanceModel()
         self.hh_k_factor = float(hh_k_factor)
@@ -582,7 +589,7 @@ class ProcessSampler:
                 ws = p_b * s_b
                 ws_sum = float(ws.sum())
                 q_score = ws / ws_sum if ws_sum > 0.0 else p_b
-                q_b = 0.5 * p_b + 0.5 * q_score
+                q_b = (1.0 - self.is_mix) * p_b + self.is_mix * q_score
                 self.bkg_prop_cdfs[b] = np.cumsum(q_b) / q_b.sum()
                 self.bkg_prop_iw[b] = np.where(q_b > 0.0, p_b / np.maximum(q_b, 1e-12), 0.0)
 
@@ -605,7 +612,7 @@ class ProcessSampler:
             ws_env = p_env * s_hh
             ws_env_sum = float(ws_env.sum())
             q_env_score = ws_env / ws_env_sum if ws_env_sum > 0.0 else p_env
-            q_env = 0.5 * p_env + 0.5 * q_env_score
+            q_env = (1.0 - self.is_mix) * p_env + self.is_mix * q_env_score
             self.hh_env_prop_cdf = np.cumsum(q_env) / q_env.sum()
             self.hh_env_prop_iw = p_env / np.maximum(q_env, 1e-12)
 
@@ -699,7 +706,7 @@ class ProcessSampler:
                 ws_chunk = p_chunk * self.hh_scores[None, :]
                 ws_sums = ws_chunk.sum(axis=1, keepdims=True)
                 q_score = np.where(ws_sums > 0.0, ws_chunk / np.maximum(ws_sums, 1e-12), p_chunk)
-                q_chunk = 0.5 * p_chunk + 0.5 * q_score
+                q_chunk = (1.0 - self.is_mix) * p_chunk + self.is_mix * q_score
                 cdf_chunk = np.cumsum(q_chunk, axis=1)
                 ev_sub = (u_chunk >= cdf_chunk).sum(axis=1).clip(0, n_events - 1)
                 row_ar = np.arange(end - start)
@@ -716,7 +723,7 @@ class ProcessSampler:
         The HH weight is linear in the three basis columns, w_i(kl) = c(kl) . b_i, so the (unnormalised) prefix
         sum of the clamped weights is ``c . P_j`` (P = cumulative sum of the basis columns, precomputed) plus a
         relu correction over the few events whose weight can be negative (``_hh_neg``). With classifier IS,
-        q = 0.5 w/W + 0.5 w s/WS (W = sum w, WS = sum w s), whose CDF is likewise a combination of prefix sums
+        q = (1-a) w/W + a w s/WS (a = ``is_mix``, W = sum w, WS = sum w s), whose CDF is likewise a combination of prefix sums
         of the basis and of basis x score. The smallest j with CDF_j > u (== the reference's
         ``(u >= cdf).sum()``) is found by a vectorised binary search, O(slots x log M_hh).
 
@@ -754,8 +761,8 @@ class ProcessSampler:
         lo = np.zeros(n, dtype=np.int64)
         hi = np.full(n, n_events, dtype=np.int64)
         rows = np.arange(n)
-        a = (0.5 if use_scores else 1.0) / w_tot
-        b = 0.5 / ws_tot if use_scores else None
+        a = ((1.0 - self.is_mix) if use_scores else 1.0) / w_tot
+        b = self.is_mix / ws_tot if use_scores else None
         for _ in range(int(np.ceil(np.log2(n_events + 1))) + 1):
             mid = (lo + hi) >> 1
             m = np.minimum(mid, n_events - 1)
@@ -778,7 +785,7 @@ class ProcessSampler:
         if use_scores:
             w_i = np.maximum((c * self.hh_weights[ev]).sum(axis=1), 0.0)
             p_i = w_i / w_tot
-            q_i = 0.5 * p_i + 0.5 * w_i * self.hh_scores[ev] / ws_tot
+            q_i = (1.0 - self.is_mix) * p_i + self.is_mix * w_i * self.hh_scores[ev] / ws_tot
             iw = p_i / np.maximum(q_i, 1e-12)
         return ev, iw
 
