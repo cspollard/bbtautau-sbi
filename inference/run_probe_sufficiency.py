@@ -30,6 +30,15 @@ lin_emb vs lin_counts is the cleanest comparison: the best a linear read-out of 
 the best a linear read-out of the binned fit's inputs can do. If lin_emb ~ lin_counts while PAIRS Z0
 (run_z0_comparison.py) is lower, the flow head is losing information.
 
+Likelihood-ratio ladder (same test sets), for the PAIRS posterior and the binned fit (``binned_nom``),
+on run_z0_comparison.py's (mu, kl) grid, which contains mu = 1 and kl = 1:
+  *_simple     log p(mu=1, kl=1) - log p(mu=0, kl=1)          SM vs background only (simple vs simple)
+  *_prof_mu    max_mu log p(mu, kl=1) - log p(mu=0, kl=1)      mu fitted, kl fixed at 1
+  *_marg_kl    log p_marg(mu=1) - log p_marg(mu=0)             kl marginalised (flat), mu fixed at 1
+  *_q0         max_mu log p_marg(mu) - log p_marg(mu=0)        what run_z0_comparison.py uses
+At mu = 0 the likelihood does not depend on kl, so the PAIRS posterior is flat in kl there up to
+approximation error. pairs_simple vs lin_emb separates flow-head error from the cost of the composite test.
+
 Inputs: --output-dir with checkpoints/config.json and stage3_best.pt (only the embedder is used).
 Output: <output-dir>/probe_sufficiency/probe_sufficiency.json and a printed summary.
 
@@ -46,12 +55,20 @@ from pathlib import Path
 
 import numpy as np
 
-from pairs_bbtautau.benchmarks import BinnedClassifierNuisanceModel, sample_full_test_sets, train_nominal_classifier
+from pairs_bbtautau.benchmarks import (
+    BinnedClassifierNuisanceModel,
+    make_theta_grid,
+    sample_full_test_sets,
+    train_nominal_classifier,
+)
 from pairs_bbtautau.config import PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
 from pairs_bbtautau.physics import ProcessSampler, StatOnlyNuisanceModel, UniformPrior2D
 from pairs_bbtautau.stages import _embed_split, load_checkpoint
+from run_binned_classifier import _mu_marginal_logp, _pairs_logpost_grid
 from run_z0_comparison import counts_for, empirical_z, per_set_sums, quant, shifted_sampler
+
+LADDER = ("simple", "prof_mu", "marg_kl", "q0")
 
 
 def parse_args() -> argparse.Namespace:
@@ -70,6 +87,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clf-batches", type=int, default=150)
     p.add_argument("--clf-patience", type=int, default=10)
     p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--n-mu-grid", type=int, default=41, help="As in run_z0_comparison.py (must contain mu = 1).")
+    p.add_argument("--n-kl-grid", type=int, default=31, help="As in run_z0_comparison.py (must contain kl = 1).")
+    p.add_argument("--no-mc-stat", action="store_true", help="As in run_z0_comparison.py.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     return p.parse_args()
 
@@ -124,8 +144,29 @@ def main() -> None:
     f_yield = {n: {p: b_nom.transform_scores(l) for p, l in d.items()} for n, d in logit.items()}
     print(f"[probe] classifier + {b_nom.n_bins}-bin binning ready ({time.time() - t_start:.0f}s)", flush=True)
 
-    def features(split_name: str, theta: np.ndarray, rng: np.random.Generator, smp) -> dict[str, np.ndarray]:
-        out: dict[str, list[np.ndarray]] = {k: [] for k in ("emb", "counts", "S_raw", "S_yield", "N")}
+    mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=args.n_mu_grid, n_kl=args.n_kl_grid)
+    i_mu1 = int(np.argmin(np.abs(mu_grid - 1.0)))
+    i_kl1 = int(np.argmin(np.abs(kl_grid - 1.0)))
+    assert mu_grid[0] == 0.0 and abs(mu_grid[i_mu1] - 1.0) < 1e-9 and abs(kl_grid[i_kl1] - 1.0) < 1e-9
+
+    def ladder(lp: np.ndarray) -> dict[str, np.ndarray]:
+        """The four log-ratio statistics from log p on the (mu, kl) grid, shape (n_sets, n_mu, n_kl)."""
+        at1 = lp[:, :, i_kl1]
+        marg = _mu_marginal_logp(lp, kl_grid)
+        return {
+            "simple": at1[:, i_mu1] - at1[:, 0],
+            "prof_mu": at1.max(axis=1) - at1[:, 0],
+            "marg_kl": marg[:, i_mu1] - marg[:, 0],
+            "q0": marg.max(axis=1) - marg[:, 0],
+        }
+
+    def features(
+        split_name: str, theta: np.ndarray, rng: np.random.Generator, smp, with_ladder: bool = False
+    ) -> dict[str, np.ndarray]:
+        keys = ["emb", "counts", "S_raw", "S_yield", "N"]
+        if with_ladder:
+            keys += [f"{m}_{l}" for m in ("pairs", "binned") for l in LADDER]
+        out: dict[str, list[np.ndarray]] = {k: [] for k in keys}
         for s in range(0, len(theta), 500):
             ds = sample_full_test_sets(smp, prior, fstats, 0, rng, fixed_theta=theta[s : s + 500])
             n_ev = ds.n_events.astype(np.float64)[:, None]
@@ -134,6 +175,19 @@ def main() -> None:
             out["S_raw"].append(per_set_sums(ds, f_raw[split_name]))
             out["S_yield"].append(per_set_sums(ds, f_yield[split_name]))
             out["N"].append(n_ev[:, 0])
+            if with_ladder:
+                tb = (per_set_sums(ds, emb[split_name]) / np.maximum(n_ev, 1.0)).astype(np.float32)
+                lps = {
+                    "pairs": _pairs_logpost_grid(model, tb, ds.n_events, mu_grid, kl_grid, device),
+                    "binned": np.concatenate([
+                        b_nom.log_likelihood_grid(out["counts"][-1][c : c + 50, :-1], mu_grid, kl_grid,
+                                                  include_mc_stat=not args.no_mc_stat)
+                        for c in range(0, len(n_ev), 50)
+                    ]),
+                }
+                for m, lp in lps.items():
+                    for l, v in ladder(lp).items():
+                        out[f"{m}_{l}"].append(v)
         return {k: np.concatenate(v) for k, v in out.items()}
 
     def theta_null(n: int, rng: np.random.Generator) -> np.ndarray:
@@ -186,14 +240,17 @@ def main() -> None:
     # ---- calibrated Z0 on the test split, nominal nuisances -------------------------------------------
     rng_t = np.random.default_rng(args.seed + 1000)
     smp_te, _ = shifted_sampler(splits["test"], cfg, {})
-    te_null = features("test", theta_null(args.n_null, rng_t), rng_t, smp_te)
-    te_sm = features("test", np.tile([1.0, 1.0], (args.n_sm, 1)), rng_t, smp_te)
+    te_null = features("test", theta_null(args.n_null, rng_t), rng_t, smp_te, with_ladder=True)
+    te_sm = features("test", np.tile([1.0, 1.0], (args.n_sm, 1)), rng_t, smp_te, with_ladder=True)
     rng_cal = np.random.default_rng(args.seed + 99)
     z0: dict[str, list[float]] = {}
     for name in ("S_raw", "S_yield"):
         z0[name] = quant(empirical_z(te_sm[name], te_null[name], rng_cal)[1])
     for name, (key, pr) in probes.items():
         z0[name] = quant(empirical_z(pr(te_sm[key]), pr(te_null[key]), rng_cal)[1])
+    for m in ("pairs", "binned"):
+        for l in LADDER:
+            z0[f"{m}_{l}"] = quant(empirical_z(te_sm[f"{m}_{l}"], te_null[f"{m}_{l}"], rng_cal)[1])
     report["z0_sm_nominal_q16_q50_q84"] = z0
     report["mean_N_null"] = float(te_null["N"].mean())
     report["n_bins"] = int(b_nom.n_bins)

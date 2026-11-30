@@ -2,6 +2,35 @@
 
 This file collects what we have learned from runs, with the settings behind each number. Add new results at the top. `outputs/` is git-ignored, so the run directories named here exist only on the machine that produced them.
 
+## 2026-11-30: Likelihood-ratio ladder: where PAIRS loses Z0 against the embedding's reach
+
+**Question.** PAIRS q0 reaches Z0 ≈ 1.9, while a linear read-out of N·T̄ (`lin_emb`) reaches 2.26 on the same embedding. Is the gap in the flow's density ratio itself, or in fitting μ and marginalising over κλ?
+
+**Method.** `run_probe_sufficiency.py` now evaluates the PAIRS posterior and the binned likelihood on the same 41×31 (μ, κλ) grid and builds four statistics from each. Every statistic is calibrated against the same μ = 0 sets (4000) and evaluated on the same SM sets (2000), all at nominal nuisances:
+- `simple`: log p(μ=1, κλ=1) − log p(μ=0). This is the simple-vs-simple ratio and is directly comparable to `lin_emb`.
+- `prof_mu`: κλ fixed at 1, maximised over μ.
+- `marg_kl`: κλ marginalised, μ fixed at 1.
+- `q0`: κλ marginalised and μ maximised. This is the analysis statistic.
+
+The binned rows use the 17-bin classifier histogram with the MC-stat term at nominal nuisances. The median-Z statistical error is about 0.03, and differences between rungs are smaller because the sets are shared.
+
+**Results** (median calibrated Z0 at the SM):
+
+| | simple | prof_mu | marg_kl | q0 | ceiling |
+|---|---|---|---|---|---|
+| PAIRS, `mu15_lr3` | 2.05 | 2.05 | 2.00 | 1.94 | `lin_emb` 2.26 |
+| PAIRS, `mu15_tilt` | 2.07 | 1.98 | 1.98 | 1.89 | `lin_emb` 2.26 |
+| Binned | 2.13 | 2.13 | 2.11 | 2.10 | `lin_counts` 2.11 |
+
+**Conclusions.**
+- **Most of the gap is in the head's density ratio, before any fitting.** PAIRS `simple` is about 0.2 below `lin_emb`. The flow's log p(SM)/p(μ=0) is a weaker test than a linear function of the same N·T̄, so the head does not extract all the information that T̄ carries. Better Stage 3 training (architecture, longer training, more on-the-fly sets) is the lever, not Stage 1.
+- **Fitting μ and marginalising over κλ costs PAIRS about 0.1–0.18, against 0.03 for the binned fit.** The binned likelihood is exact, so its composite cost is close to the true one. The extra cost for PAIRS suggests that the learned posterior's shape in μ and κλ is noisier than the true likelihood away from the SM point.
+- **The binned chain sits at its ceiling.** `binned_simple` (2.13) matches `lin_counts` (2.11), so the binned likelihood uses its histogram fully.
+- **The tilted prior does not help.** It matches lr3 on `simple`, but loses slightly more along the ladder.
+- **Caveat:** these Z0 values hold at the SM point with nominal nuisances only. See the TODO on Z0 maps over (μ, κλ) and a prior-predictive null.
+
+Results are in `inference/outputs/{mu15_lr3,mu15_tilt}/probe_sufficiency/` (local only).
+
 ## 2026-11-30: Stage 3 head: 3× learning rate, then a low-μ-tilted training prior
 
 **Question.** With the `mu15_long` embedding, a linear read-out of N·T̄ reaches Z0 2.26 but PAIRS only 1.75. Is the Stage 3 head under-trained, or does the uniform-prior NLL put too little capacity at low μ, where q0 is decided?

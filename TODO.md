@@ -44,6 +44,16 @@ TODOs
   coverage at the SM, near the interference minimum (κλ ≈ 2.4) and on both sides of the
   yield degeneracy. κλ marginal coverage is currently the weak spot (ACAUC 0.048 against
   0.017 for μ in `outputs/prod_s23`).
+- extend the Z0 comparison beyond the single SM point. Every Z0 so far (`run_z0_comparison.py`,
+  `run_probe_sufficiency.py`) is the median significance at true (μ, κλ) = (1, 1) and one
+  fixed nuisance point. That favours statistics tuned to the SM: the simple SM-vs-background
+  ratio is Neyman–Pearson optimal there, and `lin_emb`/`lin_counts` are fitted on SM vs
+  background at nominal. (1) Z0 maps over the true point: Z0 vs μ at κλ = 1, and vs κλ at
+  μ = 1 (including κλ ≈ 2.4, 5 and −3), for PAIRS q0, the binned fit and the ladder rungs.
+  (2) A calibration an analysis could actually use: build the μ = 0 null with nuisances drawn
+  from their prior (prior-predictive / hybrid null), or take the worst-case p over nuisances.
+  Report power and false-positive rates under it, alongside the current naive (nominal null)
+  and oracle (true-ψ null) calibrations
 - [x] faster data loading (selected events cached to `cache/*.npz` in `data.py`)
 - tau- and b-tagging
 - fake taus and b-jets
