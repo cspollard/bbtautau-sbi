@@ -41,6 +41,8 @@ approximation error. pairs_simple vs lin_emb separates flow-head error from the 
 
 Inputs: --output-dir with checkpoints/config.json and stage3_best.pt (only the embedder is used).
 Output: <output-dir>/probe_sufficiency/probe_sufficiency.json and a printed summary.
+--reference PATH loads a pretrained ReferenceRatioEnsemble (kl=1 scorer) instead of training the legacy
+classifier; recorded as `classifier` in the json.
 
 Example
   cd inference && uv run python run_probe_sufficiency.py --device mps --output-dir outputs/mu30
@@ -59,7 +61,7 @@ from pairs_bbtautau.benchmarks import (
     BinnedClassifierNuisanceModel,
     make_theta_grid,
     sample_full_test_sets,
-    train_nominal_classifier,
+    get_nominal_scorer,
 )
 from pairs_bbtautau.config import PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
@@ -90,6 +92,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-mu-grid", type=int, default=41, help="As in run_z0_comparison.py (must contain mu = 1).")
     p.add_argument("--n-kl-grid", type=int, default=31, help="As in run_z0_comparison.py (must contain kl = 1).")
     p.add_argument("--no-mc-stat", action="store_true", help="As in run_z0_comparison.py.")
+    p.add_argument("--reference", type=Path, default=None,
+                   help="Pretrained ReferenceRatioEnsemble file (pairs_bbtautau/reference_ratio.py); if given, use its kl=1 scorer instead of training the legacy NominalClassifier.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     return p.parse_args()
 
@@ -128,15 +132,15 @@ def main() -> None:
     emb = {n: _embed_split(model, splits[n], device=device, batch_size=2048) for n in ("test", "train_s3")}
 
     # Same classifier and binning as run_z0_comparison.py (same seed and arguments).
-    clf = train_nominal_classifier(
-        splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
+    clf, clf_info = get_nominal_scorer(
+        args.reference, splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
         epochs=args.clf_epochs, batches_per_epoch=args.clf_batches, patience=args.clf_patience, seed=args.seed,
     )
     tmpl = ProcessSampler(splits["train_s3"], StatOnlyNuisanceModel(), hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     b_nom = BinnedClassifierNuisanceModel(clf, tmpl, fstats, StatOnlyNuisanceModel(), device, n_nuis_samples=1,
                                           n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin, seed=args.seed)
     logit = {
-        n: {p: clf.score_arrays(pool.jet_features, pool.jet_mask, pool.evt_features, device=device).astype(np.float64)
+        n: {p: clf.score_pool(pool, device).astype(np.float64)
             for p, pool in splits[n].processes.items()}
         for n in ("test", "train_s3")
     }
@@ -253,6 +257,7 @@ def main() -> None:
             z0[f"{m}_{l}"] = quant(empirical_z(te_sm[f"{m}_{l}"], te_null[f"{m}_{l}"], rng_cal)[1])
     report["z0_sm_nominal_q16_q50_q84"] = z0
     report["mean_N_null"] = float(te_null["N"].mean())
+    report["classifier"] = clf_info
     report["n_bins"] = int(b_nom.n_bins)
     report["args"] = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
     report["runtime_s"] = time.time() - t_start

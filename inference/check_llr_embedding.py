@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from pairs_bbtautau.config import DEFAULT_INFERENCE_DIR, DataConfig, ModelConfig, PairsConfig, PriorConfig, resolve_device, seed_everything
+from pairs_bbtautau.config import DEFAULT_INFERENCE_DIR, DataConfig, ModelConfig, PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
 from pairs_bbtautau.models import PerEventEmbedder, ResidualMLPBlock
 from pairs_bbtautau.physics import ProcessSampler, UniformPrior2D
@@ -66,17 +66,11 @@ def _sample_balanced_raw(
     for b, cnt in zip(sampler.backgrounds, bkg_counts):
         if cnt <= 0:
             continue
-        idx = sampler._draw_process_indices(b, int(cnt), 1.0, rng)
-        pool = sampler.split.processes[b]
-        jf_list.append(pool.jet_features[idx])
-        jm_list.append(pool.jet_mask[idx])
-        ef_list.append(pool.evt_features[idx])
+        jf, jm, ef, _ = sampler.source.draw(b, int(cnt), rng)
+        jf_list.append(jf), jm_list.append(jm), ef_list.append(ef)
 
-    sig_idx = sampler._draw_process_indices(sampler.signal, n_per_class, 1.0, rng)
-    sig_pool = sampler.split.processes[sampler.signal]
-    jf_list.append(sig_pool.jet_features[sig_idx])
-    jm_list.append(sig_pool.jet_mask[sig_idx])
-    ef_list.append(sig_pool.evt_features[sig_idx])
+    jf, jm, ef, _ = sampler.source.draw(sampler.signal, n_per_class, rng, kl=1.0)
+    jf_list.append(jf), jm_list.append(jm), ef_list.append(ef)
 
     jf = torch.from_numpy(np.concatenate(jf_list, axis=0))
     jm = torch.from_numpy(np.concatenate(jm_list, axis=0))
@@ -139,9 +133,8 @@ def main() -> None:
     embs = {k: _embed_split(pairs_model, splits[k], batch_size=2048, device=device) for k in ("train_s3", "val", "test")}
 
     # 2. Train raw-event oracle classifier d_raw(x) -> logit = ln(p_s / p_b)
-    sig_pool = splits["train_s3"].processes["HH"]
     oracle_cfg = ModelConfig(embed_dim=1)
-    oracle = PerEventEmbedder(sig_pool.jet_features.shape[-1], sig_pool.evt_features.shape[-1], oracle_cfg).to(device)
+    oracle = PerEventEmbedder(train_sampler.source.jet_dim, train_sampler.source.evt_dim, oracle_cfg).to(device)
     opt_raw = torch.optim.AdamW(oracle.parameters(), lr=5e-4, weight_decay=5e-4)
     rng = np.random.default_rng(args.seed)
 

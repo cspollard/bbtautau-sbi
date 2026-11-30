@@ -34,6 +34,8 @@ Inputs (all from --output-dir, default the production run)
   checkpoints/config.json, checkpoints/stage3_best.pt   (PAIRS is NOT retrained here)
   plus the MC cache referenced by the config. The nominal classifier and the probe are trained here
   (classifier on train_s1 + val, as in run_binned_classifier.py; probe on train_s3).
+  --reference PATH loads a pretrained ReferenceRatioEnsemble (kl=1 scorer) instead of training the
+  classifier; recorded as _meta.classifier.
 
 Outputs (<output-dir>/z0_comparison/)
   z0_comparison.json   summary tables, counts, runtime, probe/classifier diagnostics
@@ -65,7 +67,7 @@ from pairs_bbtautau.benchmarks import (
     SampledEventDatasetBatch,
     make_theta_grid,
     sample_full_test_sets,
-    train_nominal_classifier,
+    get_nominal_scorer,
 )
 from pairs_bbtautau.config import DEFAULT_INFERENCE_DIR, PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
@@ -111,6 +113,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-kl-grid", type=int, default=31)
     p.add_argument("--chunk", type=int, default=10, help="Sets per binned-likelihood chunk (memory knob).")
     p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--reference", type=Path, default=None,
+                   help="Pretrained ReferenceRatioEnsemble file (pairs_bbtautau/reference_ratio.py); if given, use its kl=1 scorer instead of training the legacy NominalClassifier.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     return p.parse_args()
 
@@ -189,12 +193,10 @@ def main() -> None:
     emb = {name: _embed_split(model, splits[name], device=device, batch_size=2048) for name in ("test", "train_s3")}
 
     # ---- classifier + binned models ---------------------------------------------------------
-    t0 = time.time()
-    clf = train_nominal_classifier(
-        splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
+    clf, clf_info = get_nominal_scorer(
+        args.reference, splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
         epochs=args.clf_epochs, batches_per_epoch=args.clf_batches, patience=args.clf_patience, seed=args.seed,
     )
-    print(f"[z0] nominal classifier trained in {time.time() - t0:.1f}s")
     tmpl_stat = ProcessSampler(splits["train_s3"], StatOnlyNuisanceModel(), hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     nuis_cfg = build_nuisance_model(cfg.nuisance)
     tmpl_marg = ProcessSampler(splits["train_s3"], nuis_cfg, hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
@@ -205,7 +207,7 @@ def main() -> None:
 
     logit = {
         name: {
-            p: clf.score_arrays(pool.jet_features, pool.jet_mask, pool.evt_features, device=device).astype(np.float64)
+            p: clf.score_pool(pool, device).astype(np.float64)
             for p, pool in splits[name].processes.items()
         }
         for name in ("test", "train_s3")
@@ -320,7 +322,7 @@ def main() -> None:
     runtime = time.time() - t_start
     meta = {
         "command_args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
-        "nuisance_mode": cfg.nuisance.mode, "log_sigmas": cfg.nuisance.log_sigmas,
+        "classifier": clf_info, "nuisance_mode": cfg.nuisance.mode, "log_sigmas": cfg.nuisance.log_sigmas,
         "points": points,
         "counts": {"null_nominal": args.n_null_nominal, "null_per_shifted_point": args.n_null_shift,
                    "sm_per_point": args.n_sm, "probe_train_sets": args.n_probe_train},

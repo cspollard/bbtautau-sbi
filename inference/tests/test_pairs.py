@@ -498,8 +498,8 @@ def test_end_to_end_pairs_smoke_pipeline(tmp_path: Path, mu_tilt_frac: float):
     prior = UniformPrior2D(cfg.prior)
     device = torch.device("cpu")
     model = PairsModel(
-        jet_feat_dim=11,
-        evt_feat_dim=16,
+        jet_feat_dim=stats.jet_dim,
+        evt_feat_dim=stats.evt_dim,
         theta_mean=torch.tensor(prior.mean, dtype=torch.float32),
         theta_std=torch.tensor(prior.std, dtype=torch.float32),
         cfg=cfg.model,
@@ -657,7 +657,7 @@ def test_stage1_importance_weighted_and_m_max(tmp_path: Path) -> None:
         output_dir=tmp_path / "iw_out",
     )
     model = PairsModel(
-        11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), cfg.model
+        stats.jet_dim, stats.evt_dim, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), cfg.model
     )
     hist = train_stage1(model, splits["train_s1"], splits["val"], prior, stats, cfg, torch.device("cpu"))
     assert len(hist["val_nll"]) == 2 and np.isfinite(hist["val_nll"]).all()
@@ -784,7 +784,7 @@ def test_shape_nuisance_jes_tes_pipeline(tmp_path: Path) -> None:
         output_dir=tmp_path / "shape_out",
     )
     prior = UniformPrior2D(cfg.prior)
-    model = PairsModel(11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), cfg.model)
+    model = PairsModel(stats.jet_dim, stats.evt_dim, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), cfg.model)
     h1 = train_stage1(model, splits["train_s1"], splits["val"], prior, stats, cfg, torch.device("cpu"), nuisance_model=nuis)
     assert np.isfinite(h1["val_nll"]).all()
     aggs = run_stage2(model, splits, prior, cfg, torch.device("cpu"), nuisance_model=nuis, feature_stats=stats)
@@ -856,7 +856,7 @@ def test_stage1_custom_importance_sampler_unbiased(tmp_path) -> None:
     )
     cfg = PairsConfig(data=dcfg, prior=prior.cfg, model=mcfg, train=tcfg, output_dir=tmp_path)
     model = PairsModel(
-        11, 16, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), mcfg
+        fstats.jet_dim, fstats.evt_dim, torch.tensor(prior.mean, dtype=torch.float32), torch.tensor(prior.std, dtype=torch.float32), mcfg
     )
     hist = train_stage1(
         model, splits["train_s1"], splits["val"], prior, fstats, cfg, torch.device("cpu"), importance_sampler=custom

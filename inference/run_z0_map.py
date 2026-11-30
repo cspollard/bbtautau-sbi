@@ -37,6 +37,9 @@ values that use it are counted in ``tail_frac_used`` in the json.
 
 Outputs (<output-dir>/z0_map/): z0_map.json, stats.npz, z0_map.png
 
+--reference PATH loads a pretrained ReferenceRatioEnsemble (kl=1 scorer) instead of training the legacy
+classifier; recorded as _meta.classifier.
+
 Example
   cd inference && uv run python run_z0_map.py --device mps --output-dir outputs/mu15_lr3
 """
@@ -60,7 +63,7 @@ from pairs_bbtautau.benchmarks import (
     BinnedClassifierNuisanceModel,
     make_theta_grid,
     sample_full_test_sets,
-    train_nominal_classifier,
+    get_nominal_scorer,
 )
 from pairs_bbtautau.config import DEFAULT_INFERENCE_DIR, PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
@@ -107,6 +110,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk", type=int, default=10)
     p.add_argument("--scale", type=float, default=1.0, help="Multiply all set counts (smoke tests).")
     p.add_argument("--seed", type=int, default=321)
+    p.add_argument("--reference", type=Path, default=None,
+                   help="Pretrained ReferenceRatioEnsemble file (pairs_bbtautau/reference_ratio.py); if given, use its kl=1 scorer instead of training the legacy NominalClassifier.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     return p.parse_args()
 
@@ -204,19 +209,17 @@ def main() -> None:
     model.eval()
     emb = _embed_split(model, splits["test"], device=device, batch_size=2048)
 
-    t0 = time.time()
-    clf = train_nominal_classifier(
-        splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
+    clf, clf_info = get_nominal_scorer(
+        args.reference, splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
         epochs=args.clf_epochs, batches_per_epoch=args.clf_batches, patience=args.clf_patience, seed=args.seed,
     )
-    print(f"[map] classifier trained in {time.time() - t0:.0f}s", flush=True)
     tmpl_stat = ProcessSampler(splits["train_s3"], StatOnlyNuisanceModel(), hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     nuis_cfg = build_nuisance_model(cfg.nuisance)
     tmpl_marg = ProcessSampler(splits["train_s3"], nuis_cfg, hh_k_factor=cfg.data.hh_k_factor, feature_stats=fstats)
     kw = dict(n_bins=args.n_bins, min_sb_per_bin=args.min_sb_per_bin, seed=args.seed)
     b_nom = BinnedClassifierNuisanceModel(clf, tmpl_stat, fstats, StatOnlyNuisanceModel(), device, n_nuis_samples=1, **kw)
     b_marg = BinnedClassifierNuisanceModel(clf, tmpl_marg, fstats, nuis_cfg, device, n_nuis_samples=args.n_nuis_samples, **kw)
-    logit = {p: clf.score_arrays(pool.jet_features, pool.jet_mask, pool.evt_features, device=device).astype(np.float64)
+    logit = {p: clf.score_pool(pool, device).astype(np.float64)
              for p, pool in splits["test"].processes.items()}
     f_yield = {p: b_nom.transform_scores(l) for p, l in logit.items()}
     mu_grid, kl_grid, _ = make_theta_grid(prior, n_mu=args.n_mu_grid, n_kl=args.n_kl_grid)
@@ -340,7 +343,7 @@ def main() -> None:
 
     meta = {
         "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
-        "log_sigmas": sig, "nuis_points": NUIS_POINTS, "mu_scan": MU_SCAN, "kl_scan": KL_SCAN,
+        "classifier": clf_info, "log_sigmas": sig, "nuis_points": NUIS_POINTS, "mu_scan": MU_SCAN, "kl_scan": KL_SCAN,
         "mean_N": {k: float(d["N"].mean()) for k, d in raw.items()},
         "runtime_s": time.time() - t_start,
     }

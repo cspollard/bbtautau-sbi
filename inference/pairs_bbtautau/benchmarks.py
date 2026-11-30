@@ -29,7 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any
+from pathlib import Path
 
 import numpy as np
 from scipy.special import gammaln, logsumexp
@@ -38,7 +38,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
-from .data import FeatureStats, SplitDataset, featurize_raw_jets
+from .data import EventBatch, FeatureStats, SplitDataset, SplitProcessPool, masses_from_invariants
 from .metrics import (
     EvaluationResults,
     compute_empirical_coverage_1d,
@@ -47,11 +47,9 @@ from .metrics import (
 from .models import PerEventEmbedder, ResidualMLPBlock
 from .physics import (
     NuisanceModel,
-    NuisanceSample,
     ProcessSampler,
     UniformPrior2D,
-    apply_shape_nuisance_to_raw_jets,
-    compute_hh_weights,
+    EventSource,
     hh_reweight_coefficients,
 )
 
@@ -262,9 +260,22 @@ class SampledEventDatasetBatch:
 
 def _unstd_m_bbtt_m_bb(evt_features: np.ndarray, stats: FeatureStats) -> tuple[np.ndarray, np.ndarray]:
     """Recover physical (m_bbtt, m_bb) in GeV from standardized SplitProcessPool.evt_features."""
+    if stats.mode == "p3":
+        x = evt_features[:, :2].astype(np.float64) * stats.evt_std[:2].astype(np.float64) + stats.evt_mean[:2].astype(np.float64)
+        return x[:, 0], x[:, 1]
     m_bbtt = (evt_features[:, 1].astype(np.float64) * float(stats.evt_std[1]) + float(stats.evt_mean[1])) * 300.0
     m_bb = (evt_features[:, 2].astype(np.float64) * float(stats.evt_std[2]) + float(stats.evt_mean[2])) * 125.0
     return m_bbtt, m_bb
+
+
+def _pool_m_bbtt_m_bb(
+    pool: SplitProcessPool, stats: FeatureStats, idx: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Physical (m_bbtt, m_bb) in GeV of events ``idx`` of ``pool`` (from its raw invariants when present)."""
+    if pool.invariants is not None:
+        m = masses_from_invariants(pool.invariants if idx is None else pool.invariants[idx])
+        return m[:, 0], m[:, 1]
+    return _unstd_m_bbtt_m_bb(pool.evt_features if idx is None else pool.evt_features[idx], stats)
 
 
 def sample_full_test_sets(
@@ -306,7 +317,7 @@ def sample_full_test_sets(
             idx_b = sampler._draw_process_indices(b, n_b, kl, rng)
             idx_map[b] = idx_b
             if n_b > 0:
-                m1, m2 = _unstd_m_bbtt_m_bb(sampler.split.processes[b].evt_features[idx_b], feature_stats)
+                m1, m2 = _pool_m_bbtt_m_bb(sampler.split.processes[b], feature_stats, idx_b)
                 m_bbtt_parts.append(m1)
                 m_bb_parts.append(m2)
 
@@ -315,7 +326,7 @@ def sample_full_test_sets(
         idx_s = sampler._draw_process_indices(sampler.signal, n_s, kl, rng)
         idx_map[sampler.signal] = idx_s
         if n_s > 0:
-            m1, m2 = _unstd_m_bbtt_m_bb(sampler.split.processes[sampler.signal].evt_features[idx_s], feature_stats)
+            m1, m2 = _pool_m_bbtt_m_bb(sampler.split.processes[sampler.signal], feature_stats, idx_s)
             m_bbtt_parts.append(m1)
             m_bb_parts.append(m2)
 
@@ -373,14 +384,14 @@ class BinnedLikelihoodModel:
         self.bkg_hist = np.zeros((n_b1, n_b2), dtype=np.float64)
         for b in sampler.backgrounds:
             pool = sampler.split.processes[b]
-            m1, m2 = _unstd_m_bbtt_m_bb(pool.evt_features, feature_stats)
+            m1, m2 = _pool_m_bbtt_m_bb(pool, feature_stats)
             h, _, _ = np.histogram2d(
                 m1, m2, bins=[self.m_bbtt_edges, self.m_bb_edges], weights=pool.weights[:, 0]
             )
             self.bkg_hist += h
 
         sig = sampler.split.processes[sampler.signal]
-        m1_s, m2_s = _unstd_m_bbtt_m_bb(sig.evt_features, feature_stats)
+        m1_s, m2_s = _pool_m_bbtt_m_bb(sig, feature_stats)
         w_s = sampler.hh_weights
         self.hh_hists = np.stack(
             [
@@ -522,18 +533,18 @@ def train_nre_oracle(
     lr: float = 5e-4,
     seed: int = 123,
     mu_max_train: float | None = None,
+    augment: bool = False,
 ) -> SingleEventNREOracle:
     """Train N=1 NRE oracle distinguishing (x, theta) ~ p(x|theta)p(theta) vs p_ref(x)p(theta).
 
     mu_max_train=None uses prior.mu_max (the analysis prior range).
     """
-    train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
-    val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor)
+    train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor, augment=augment)
+    val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor, feature_stats=train_sampler.feature_stats)
 
-    sig_pool = train_split.processes[train_split.signal]
     model = SingleEventNREOracle(
-        jet_feat_dim=sig_pool.jet_features.shape[-1],
-        evt_feat_dim=sig_pool.evt_features.shape[-1],
+        jet_feat_dim=train_sampler.source.jet_dim,
+        evt_feat_dim=train_sampler.source.evt_dim,
         theta_mean=prior.mean,
         theta_std=prior.std,
         cfg=cfg,
@@ -609,15 +620,11 @@ def evaluate_nre_oracle_sets(
 
     # Pre-embed every unique test MC event once
     proc_embs: dict[str, torch.Tensor] = {}
-    for pname, pool in test_sampler.split.processes.items():
+    for pname in test_sampler.split.processes:
         embs = []
-        n_p = pool.num_events
-        for s in range(0, n_p, 2048):
-            e = min(s + 2048, n_p)
-            jf = torch.from_numpy(pool.jet_features[s:e]).to(device)
-            jm = torch.from_numpy(pool.jet_mask[s:e]).to(device)
-            ef = torch.from_numpy(pool.evt_features[s:e]).to(device)
-            embs.append(oracle.encode_events(jf, jm, ef).cpu())
+        for _, jf, jm, ef in test_sampler.source.iter_inputs(pname, 2048):
+            t = [torch.from_numpy(a).to(device) for a in (jf, jm, ef)]
+            embs.append(oracle.encode_events(*t).cpu())
         proc_embs[pname] = torch.cat(embs, dim=0) if embs else torch.empty(0, oracle.embedder.out_proj.out_features)
 
     # Precompute theta_net outputs on the 2D grid: (G, d)
@@ -677,6 +684,7 @@ class NominalClassifier(nn.Module):
         super().__init__()
         self.embedder = PerEventEmbedder(jet_feat_dim, evt_feat_dim, cfg)
         self.head = nn.Linear(cfg.embed_dim, 1)
+        self.featurizer: FeatureStats | None = None  # set by ``train_nominal_classifier``
 
     def forward(self, jet_feats: torch.Tensor, jet_mask: torch.Tensor, evt_feats: torch.Tensor) -> torch.Tensor:
         return self.head(self.embedder(jet_feats, jet_mask, evt_feats)).squeeze(-1)
@@ -704,6 +712,18 @@ class NominalClassifier(nn.Module):
             out[s:e] = self(jf, jm, ef).cpu().numpy()
         return out
 
+    def score_pool(self, pool: SplitProcessPool, device: torch.device) -> np.ndarray:
+        """Logits for every event of ``pool``, featurised with the classifier's own featurizer."""
+        if self.featurizer is None:
+            return self.score_arrays(pool.jet_features, pool.jet_mask, pool.evt_features, device)
+        return self.score_arrays(*self.featurizer.pool_inputs(pool), device)
+
+    def score_events(self, events: EventBatch, device: torch.device) -> np.ndarray:
+        """Logits for raw events (e.g. JES/TES-shifted), featurised with the classifier's own featurizer."""
+        if self.featurizer is None:
+            raise ValueError("classifier has no featurizer")
+        return self.score_arrays(*self.featurizer(events), device)
+
 
 def train_nominal_classifier(
     train_split: SplitDataset,
@@ -718,50 +738,36 @@ def train_nominal_classifier(
     seed: int = 123,
     patience: int = 15,
     max_seconds: float | None = None,
+    augment: bool = False,
 ) -> NominalClassifier:
     """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances.
+
+    Events come from ``EventSource`` (``augment``: exact phi-rotation / eta-flip of training events);
+    the returned model carries the training split's featurizer (``score_pool`` / ``score_events``).
 
     Each batch is half signal, half background (background split by nominal yields), so the logit
     estimates ln(p_s/p_b). AdamW + cosine LR, early stopping on ``val_split`` BCE after ``patience``
     epochs without improvement, optional wall-clock cap ``max_seconds``. Returns the best-validation model.
     """
-    train_sampler = ProcessSampler(train_split, hh_k_factor=hh_k_factor)
-    val_sampler = ProcessSampler(val_split, hh_k_factor=hh_k_factor)
+    train_src = EventSource(train_split, augment=augment, hh_k_factor=hh_k_factor)
+    val_src = EventSource(val_split, featurizer=train_src.featurizer, hh_k_factor=hh_k_factor)
 
-    sig_pool = train_split.processes[train_split.signal]
-    model = NominalClassifier(
-        jet_feat_dim=sig_pool.jet_features.shape[-1],
-        evt_feat_dim=sig_pool.evt_features.shape[-1],
-        cfg=cfg,
-    ).to(device)
+    model = NominalClassifier(jet_feat_dim=train_src.jet_dim, evt_feat_dim=train_src.evt_dim, cfg=cfg).to(device)
+    model.featurizer = train_src.featurizer
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=5e-4)
     rng = np.random.default_rng(seed)
 
-    def sample_50_50(smp: ProcessSampler, bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def sample_50_50(src: EventSource, bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         half = bs // 2
-        idx_s = smp._draw_process_indices(smp.signal, half, 1.0, rng)
-        sp = smp.split.processes[smp.signal]
-        bkg_probs = np.array([smp.bkg_yields[b] for b in smp.backgrounds], dtype=np.float64)
-        bkg_probs /= max(bkg_probs.sum(), 1e-12)
-        bkg_counts = rng.multinomial(bs - half, bkg_probs)
-        jf_parts = [sp.jet_features[idx_s]]
-        jm_parts = [sp.jet_mask[idx_s]]
-        ef_parts = [sp.evt_features[idx_s]]
-        for b, nb in zip(smp.backgrounds, bkg_counts):
-            if nb <= 0:
-                continue
-            ib = smp._draw_process_indices(b, int(nb), 1.0, rng)
-            bp = smp.split.processes[b]
-            jf_parts.append(bp.jet_features[ib])
-            jm_parts.append(bp.jet_mask[ib])
-            ef_parts.append(bp.evt_features[ib])
-        jf = torch.from_numpy(np.concatenate(jf_parts, axis=0))
-        jm = torch.from_numpy(np.concatenate(jm_parts, axis=0))
-        ef = torch.from_numpy(np.concatenate(ef_parts, axis=0))
+        bkg_y = np.array([src.weights(b).sum() for b in src.backgrounds], dtype=np.float64)
+        bkg_counts = rng.multinomial(bs - half, bkg_y / max(bkg_y.sum(), 1e-12))
+        parts = [src.draw(src.signal, half, rng, kl=1.0)[:3]]
+        parts += [src.draw(b, int(nb), rng)[:3] for b, nb in zip(src.backgrounds, bkg_counts) if nb > 0]
+        jf, jm, ef = (torch.from_numpy(np.concatenate([p[i] for p in parts], axis=0)) for i in range(3))
         y = torch.cat([torch.ones(half), torch.zeros(bs - half)], dim=0)
         return jf, jm, ef, y
 
-    val_batch = sample_50_50(val_sampler, 4096)
+    val_batch = sample_50_50(val_src, 4096)
     best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs * batches_per_epoch, 1), eta_min=1e-5)
@@ -771,7 +777,7 @@ def train_nominal_classifier(
     for ep in range(epochs):
         model.train()
         for _ in range(batches_per_epoch):
-            jf, jm, ef, y = [t.to(device) for t in sample_50_50(train_sampler, batch_size)]
+            jf, jm, ef, y = [t.to(device) for t in sample_50_50(train_src, batch_size)]
             loss = F.binary_cross_entropy_with_logits(model(jf, jm, ef), y)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -798,6 +804,37 @@ def train_nominal_classifier(
     return model
 
 
+def get_nominal_scorer(
+    reference: "Path | str | None",
+    train_split: SplitDataset,
+    val_split: SplitDataset,
+    cfg: ModelConfig,
+    device: torch.device,
+    hh_k_factor: float = 1.0,
+    log=print,
+    **train_kwargs,
+):
+    """Return ``(scorer, info)``: a pretrained reference ensemble scorer, or a freshly trained legacy classifier.
+
+    With ``reference`` (path to a ``ReferenceRatioEnsemble`` file) the ensemble is loaded on ``device`` and
+    ``ens.scorer(kl=1.0)`` is returned (no training). Otherwise ``train_nominal_classifier`` is run with
+    ``train_kwargs``. Either object exposes ``score_pool(pool, device)`` and ``score_events(events, device)``
+    (featurising with its own featurizer; use these rather than ``score_arrays`` on pool arrays) returning
+    ln p_s/p_b at the SM. ``info`` is a JSON-serialisable record of the choice.
+    """
+    t0 = time.time()
+    if reference is not None:
+        from .reference_ratio import ReferenceRatioEnsemble
+
+        ens = ReferenceRatioEnsemble.load(Path(reference), device)
+        scorer = ens.scorer(kl=1.0)
+        log(f"[clf] using pretrained reference ensemble {reference} (loaded in {time.time() - t0:.1f}s; no training)")
+        return scorer, {"classifier": "reference_ratio", "reference": str(reference)}
+    clf = train_nominal_classifier(train_split, val_split, cfg, device, hh_k_factor=hh_k_factor, **train_kwargs)
+    log(f"[clf] legacy NominalClassifier trained in {time.time() - t0:.0f}s")
+    return clf, {"classifier": "legacy_nominal", "reference": None}
+
+
 class NominalClassifierImportanceSampler:
     """Importance sampler using a trained NominalClassifier surrogate (sigmoid(logit) scores)."""
 
@@ -819,6 +856,7 @@ class NominalClassifierImportanceSampler:
         patience: int = 10,
         max_seconds: float | None = 180.0,
         seed: int = 123,
+        augment: bool = False,
     ) -> "NominalClassifierImportanceSampler":
         """Train a ``NominalClassifier`` (wall-clock capped at ``max_seconds``) and wrap it."""
         clf = train_nominal_classifier(
@@ -833,6 +871,7 @@ class NominalClassifierImportanceSampler:
             patience=patience,
             max_seconds=max_seconds,
             seed=seed,
+            augment=augment,
         )
         return cls(clf, device)
 
@@ -840,9 +879,7 @@ class NominalClassifierImportanceSampler:
         """Per-process, per-event signal-likeness s(x) = sigmoid(logit) in (0, 1) for every pool in ``split``."""
         scores: dict[str, np.ndarray] = {}
         for pname, pool in split.processes.items():
-            logits = self.classifier.score_arrays(
-                pool.jet_features, pool.jet_mask, pool.evt_features, device=self.device
-            ).astype(np.float64)
+            logits = self.classifier.score_pool(pool, self.device).astype(np.float64)
             probs = np.where(logits >= 0.0, 1.0 / (1.0 + np.exp(-logits)), np.exp(logits) / (1.0 + np.exp(logits)))
             scores[pname] = probs
         return scores
@@ -884,20 +921,9 @@ class BinnedClassifierNuisanceModel:
 
         split = template_sampler.split
         sig_pool = split.processes[template_sampler.signal]
-        sig_scores = self.transform_scores(
-            classifier.score_arrays(
-                sig_pool.jet_features, sig_pool.jet_mask, sig_pool.evt_features, device=device
-            )
-        )
+        sig_scores = self.transform_scores(classifier.score_pool(sig_pool, device))
         nom_bkg_scores = {
-            b: self.transform_scores(
-                classifier.score_arrays(
-                    split.processes[b].jet_features,
-                    split.processes[b].jet_mask,
-                    split.processes[b].evt_features,
-                    device=device,
-                )
-            )
+            b: self.transform_scores(classifier.score_pool(split.processes[b], device))
             for b in template_sampler.backgrounds
         }
 
@@ -972,15 +998,13 @@ class BinnedClassifierNuisanceModel:
                 jer = float(psi_r.get("jer_scale", 0.0))
                 for b in template_sampler.backgrounds:
                     pool = split.processes[b]
-                    shifted = apply_shape_nuisance_to_raw_jets(pool.raw_jets, pool.jet_mask, jes, tes, jer, rng=rng)
-                    jf, ef, pass_w = featurize_raw_jets(shifted, pool.jet_mask, feature_stats)
-                    sc = self.transform_scores(classifier.score_arrays(jf, pool.jet_mask, ef, device=device))
+                    shifted, pass_w = pool.events().shifted(jes, tes, jer, rng=rng)
+                    sc = self.transform_scores(classifier.score_events(shifted, device))
                     w = pool.weights[:, 0] * pass_w * nuisance_model.process_rate_multiplier(b, psi_r)
                     self.bkg_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w)[0]
                     self.bkg_w2_templates[r] += np.histogram(sc, bins=self.bin_edges, weights=w**2)[0]
-                shifted_s = apply_shape_nuisance_to_raw_jets(sig_pool.raw_jets, sig_pool.jet_mask, jes, tes, jer, rng=rng)
-                jf_s, ef_s, pass_ws = featurize_raw_jets(shifted_s, sig_pool.jet_mask, feature_stats)
-                sc_s = self.transform_scores(classifier.score_arrays(jf_s, sig_pool.jet_mask, ef_s, device=device))
+                shifted_s, pass_ws = sig_pool.events().shifted(jes, tes, jer, rng=rng)
+                sc_s = self.transform_scores(classifier.score_events(shifted_s, device))
                 s_mult = nuisance_model.process_rate_multiplier(template_sampler.signal, psi_r)
                 w_sig = template_sampler.hh_weights * (pass_ws * s_mult)[:, None]
                 for c in range(3):

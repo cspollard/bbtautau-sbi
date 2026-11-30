@@ -4,7 +4,8 @@ Reads (from a finished ``run_pipeline.py`` run, ``--output-dir``): checkpoints/c
 (lumi, k-factor, prior, data paths, model size, nuisance config), checkpoints/stage3_best.pt
 and stage2_cache/agg_test.pt, plus the CSV/.npz data described in the config.
 
-Method: trains a ``NominalClassifier`` (HH at kl=1 vs background) on train_s1 (validated on
+Method: trains a ``NominalClassifier`` (or, with ``--reference PATH``, loads a pretrained
+``ReferenceRatioEnsemble`` scorer, recorded as ``_meta.classifier``) (HH at kl=1 vs background) on train_s1 (validated on
 val) at the nominal nuisance point, builds a ``BinnedClassifierNuisanceModel`` (templates from
 train_s3: ``--n-bins`` equal-width bins of ln(1+s/b) up to the 98th percentile of signal scores,
 merged from the top until every bin has >= ``--min-sb-per-bin`` expected S+B events; moment-matched
@@ -49,7 +50,7 @@ from pairs_bbtautau.benchmarks import (
     evaluate_grid_posteriors,
     make_theta_grid,
     sample_full_test_sets,
-    train_nominal_classifier,
+    get_nominal_scorer,
 )
 from pairs_bbtautau.config import DEFAULT_INFERENCE_DIR, PairsConfig, resolve_device, seed_everything
 from pairs_bbtautau.data import build_splits, load_or_build_process_cache
@@ -81,6 +82,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-kl-grid", type=int, default=71, help="Posterior grid points in kappa_lambda.")
     p.add_argument("--eval-samples", type=int, default=1000, help="Posterior samples per dataset for NLL/ACAUC.")
     p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
+    p.add_argument("--reference", type=Path, default=None,
+                   help="Pretrained ReferenceRatioEnsemble file (pairs_bbtautau/reference_ratio.py); if given, use its kl=1 scorer instead of training the legacy NominalClassifier.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
     return p.parse_args()
 
@@ -183,19 +186,10 @@ def main() -> None:
     emb_test = _embed_split(model, splits["test"], device=device, batch_size=2048)
 
     # ---- Nominal classifier + binned model --------------------------------------------
-    t0 = time.time()
-    clf = train_nominal_classifier(
-        train_split=splits["train_s1"],
-        val_split=splits["val"],
-        cfg=cfg.model,
-        device=device,
-        hh_k_factor=cfg.data.hh_k_factor,
-        epochs=args.clf_epochs,
-        batches_per_epoch=args.clf_batches,
-        patience=args.clf_patience,
-        seed=args.seed,
+    clf, clf_info = get_nominal_scorer(
+        args.reference, splits["train_s1"], splits["val"], cfg.model, device, hh_k_factor=cfg.data.hh_k_factor,
+        epochs=args.clf_epochs, batches_per_epoch=args.clf_batches, patience=args.clf_patience, seed=args.seed,
     )
-    print(f"[binned] Nominal classifier trained in {time.time() - t0:.1f}s")
     if args.binned_nuisances == "config":
         nuis, n_nuis = build_nuisance_model(cfg.nuisance), args.n_nuis_samples
     else:
@@ -208,7 +202,7 @@ def main() -> None:
     print(f"[binned] {binned.n_bins} bins after merging (n_bins={args.n_bins}, min_sb_per_bin={args.min_sb_per_bin})")
     test_scores = {
         p: binned.transform_scores(
-            clf.score_arrays(pool.jet_features, pool.jet_mask, pool.evt_features, device=device)
+            clf.score_pool(pool, device)
         )
         for p, pool in splits["test"].processes.items()
     }
@@ -295,7 +289,7 @@ def main() -> None:
     out_dir = args.output_dir / "binned_classifier"
     (out_dir / "figs").mkdir(parents=True, exist_ok=True)
     results["_meta"] = {
-        "n_bins_after_merge": binned.n_bins, "bin_edges": binned.bin_edges.tolist(), "mc_stat": mc_stat,
+        "classifier": clf_info, "n_bins_after_merge": binned.n_bins, "bin_edges": binned.bin_edges.tolist(), "mc_stat": mc_stat,
         "binned_nuisances": args.binned_nuisances, "n_prior_sets": int(len(theta_prior)),
         "n_null_sets": args.n_null_sets, "n_sm_sets": args.n_sm_sets,
         "grid": [args.n_mu_grid, args.n_kl_grid],

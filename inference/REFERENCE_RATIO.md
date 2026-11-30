@@ -1,0 +1,118 @@
+# Reference per-event density-ratio estimators
+
+`pairs_bbtautau/reference_ratio.py` holds the per-event baseline that PAIRS is compared against: a
+calibrated ensemble of multiclass classifiers, with estimators of ln s/b(x) and ln(1 + μ s/b)(x)
+at any κλ and any background rates. `run_reference_ratio.py` trains, calibrates and validates it.
+Tests are in `tests/test_reference_ratio.py`. Validation results are in
+[findings/2026-11-30-reference-ratio.md](../findings/2026-11-30-reference-ratio.md).
+
+## What it estimates
+
+For one event x:
+
+| quantity | definition |
+|---|---|
+| s(x; κλ) | Σ_j c_j(κλ) W_j f_j(x): expected HH event density at μ = 1 |
+| b(x; ψ) | Σ_p ψ_p B_p b_p(x): expected background event density |
+| ln s/b(x; κλ, ψ) | `RatioEstimator.log_s_over_b` |
+| ln(1 + μ s/b)(x; κλ, ψ) | `RatioEstimator.log1p_mu_s_over_b` |
+| ln p_s/p_b(x; κλ, ψ) | ln s/b − ln S(κλ)/B(ψ), `RatioEstimator.log_ps_over_pb` |
+| ln Y_c f_c(x)/b(x; ψ) | every class against the background, `RatioEstimator.log_class_over_bkg` |
+
+Here j runs over the HH weight columns (κλ = 1, 0, 2), f_j is the normalised HH density of
+column j, W_j its yield (HH K-factor included), and c_j(κλ) the quadratic coefficients of
+`physics.hh_reweight_coefficients`. b_p and B_p are the normalised density and yield of
+background p (top, DYbb, ZH, higgs), and ψ_p is a rate multiplier (default 1).
+
+ln(1 + μ s/b) is the per-event term of the extended likelihood ratio,
+ln L(μ, κλ, ψ)/L(0, κλ, ψ) = −μ S(κλ) + Σ_i ln(1 + μ s/b(x_i; κλ, ψ)).
+So the estimators give an unbinned likelihood in (μ, κλ, ψ) as well as binned or summed statistics.
+
+## Method
+
+- **One classifier, seven classes**: {HH@κλ=1, HH@κλ=0, HH@κλ=2, top, ZH, higgs, DYbb}, trained
+  with equal class priors and each class drawn from its own normalised density.
+  - Backgrounds are drawn by MC weight.
+  - The three HH classes share HH events, drawn from the equal mixture (1/3) Σ_j f_j, with soft
+    labels q_ij = (w_ij/W_j) / Σ_k (w_ik/W_k).
+  - The cross-entropy minimiser is then p(c|x) = f_c(x) / Σ_c' f_c'(x), so every density ratio is a
+    logit difference. The κλ basis is exact without splitting the HH sample, and the background
+    composition can change (ψ) without retraining.
+- **Network**: `PerEventEmbedder` (the PAIRS Stage 1 architecture, the same `ModelConfig`) with a
+  seven-logit linear head. AdamW, warmup then cosine decay, gradient clipping, early stopping on
+  validation cross-entropy.
+- **Ensemble**: `--n-members` seeds, averaged in log-probability.
+- **Calibration**: an affine map of the averaged log-probabilities, z = A logp + b, then softmax.
+  `temp_bias` uses A = I/T; `matrix` uses a full A. It is fitted by weighted cross-entropy on the
+  full calibration split (every event, with its MC weight). The mode with the lowest validation
+  cross-entropy is kept.
+- **Splits**:
+
+  | split | use |
+  |---|---|
+  | `train_s1` | training (as PAIRS Stage 1) |
+  | `val` | early stopping, choice of calibration mode |
+  | `train_s3` | fitting the calibration (the split the binned fit takes its templates from) |
+  | `test` | every validation check |
+
+## Validation checks (`run_reference_ratio.py`, all on `test`)
+
+1. **Cross-entropy** of every member, the ensemble and each calibration mode.
+2. **Ratio closure.** In bins of the predicted ln s/b, compare the HH MC yield N with the
+   background MC reweighted by the prediction, P = Σ_bkg w ŝ/b̂. A calibrated estimator has
+   N/P = 1 in every bin. This is checked for the SM, for κλ ∈ {−3, 0, 2, 2.4, 5, 8}, and in
+   quantile bins of the predicted ratio for each of the seven classes.
+3. **Spectrum closure.** HH m_bbtt and m_bb spectra against the background reweighted by ŝ/b̂.
+4. **Sum rules.** Σ_bkg w ŝ/b̂ = S(κλ), and Σ_bkg w Y_c f̂_c/b̂ = Y_c for each class.
+5. **Ensemble spread** of ln s/b, with each member put through the same calibration, as a function
+   of ln s/b.
+6. **Power.** Gaussian-limit Z of the linear statistic Σ_i ln(1 + ŝ/b̂(x_i)), which is
+   ∫ s g / √(∫ b g²) with Poisson-bootstrap MC errors. It is computed at each κλ for three choices
+   of ŝ/b̂: the κλ-matched reference, the SM reference, and the legacy binary `NominalClassifier`.
+   It ranks per-event scores. Its absolute value is optimistic: the real null distribution of the
+   sum is skewed by rare background events with large g.
+
+Every comparison also reports the legacy single binary classifier (`NominalClassifier`, the
+settings used by `run_z0_map.py`). Its logit plus ln S/B is its estimate of ln s/b.
+
+**Limitation that cannot be removed.** Calibration can only be checked where there is background
+MC. Above ln s/b ≈ 3–4 the test split has no background events, so N/P is undefined there. That
+region holds a small but non-zero part of the HH yield, which the validation reports.
+
+## Usage
+
+```python
+from pairs_bbtautau.reference_ratio import ReferenceRatioEnsemble
+
+ens = ReferenceRatioEnsemble.load("outputs/reference_ratio/reference_ratio.pt", device)
+logf = ens.log_f(pool.jet_features, pool.jet_mask, pool.evt_features, device)  # (n, 7), calibrated
+est = ens.estimator
+lsb = est.log_s_over_b(logf, kl=1.0, psi={"top": 1.2})       # ln s/b
+l1p = est.log1p_mu_s_over_b(logf, mu=1.0, kl=5.0)              # ln(1 + mu s/b)
+S, B = est.signal_yield(5.0), est.background_yield({"top": 1.2})
+
+scorer = ens.scorer(kl=1.0)  # NominalClassifier drop-in: score_arrays(...) -> ln p_s/p_b
+```
+
+`scorer` can replace `NominalClassifier` in `BinnedClassifierNuisanceModel`. Score each split once
+with `ens.score_split(split, device)` (member log-probabilities, (K, n, 7) per pool), then
+`ens.combine(...)`. Every (κλ, ψ) after that is cheap numpy.
+
+Scripts that train a legacy `NominalClassifier` (`run_z0_map.py`, `run_z0_comparison.py`,
+`run_binned_classifier.py`, `run_probe_sufficiency.py`) take `--reference PATH`: the ensemble is loaded
+and `ens.scorer(kl=1.0)` is used everywhere the classifier was (binned fit, `S_yield`, ladder rungs), no
+classifier training; without it the legacy classifier is trained as before. The choice is made by
+`benchmarks.get_nominal_scorer` and recorded as `classifier` in each script's output json.
+
+```bash
+uv run python run_z0_map.py --device mps --output-dir outputs/mu15_lr3 --reference outputs/reference_ratio/reference_ratio.pt
+```
+
+## Reproduce
+
+```bash
+cd inference
+uv run python run_reference_ratio.py --device mps --config-dir outputs/mu15_lr3 --out-dir outputs/reference_ratio
+```
+
+Each step resumes from what is already in `--out-dir`. Peak RSS is about 6 GB.

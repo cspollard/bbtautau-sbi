@@ -345,9 +345,7 @@ def main() -> None:
     if args.stage == "prepare":
         return
 
-    sample_sig = splits["train_s1"].processes[cfg.data.signal]
-    jet_feat_dim = int(sample_sig.jet_features.shape[2])
-    evt_feat_dim = int(sample_sig.evt_features.shape[1])
+    jet_feat_dim, evt_feat_dim = feature_stats.jet_dim, feature_stats.evt_dim
 
     hist_s1 = None
     hist_s3 = None

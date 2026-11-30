@@ -28,7 +28,7 @@ from tqdm import tqdm
 
 from .benchmarks import NominalClassifierImportanceSampler
 from .config import PairsConfig, PriorConfig
-from .data import FeatureStats, SplitDataset, featurize_raw_jets
+from .data import FeatureStats, SplitDataset
 from .models import PairsModel
 from .physics import (
     EventImportanceSampler,
@@ -38,7 +38,7 @@ from .physics import (
     TiltedMuPrior,
     UniformPrior2D,
     VectorizedAggregateSampler,
-    apply_shape_nuisance_to_raw_jets,
+    EventSource,
 )
 
 
@@ -181,6 +181,7 @@ def train_stage1(
             device=device,
             hh_k_factor=cfg.data.hh_k_factor,
             seed=tcfg.seed,
+            augment=tcfg.augment,
         )
     event_scores = importance_sampler.score_split(train_split) if importance_sampler is not None else None
     train_sampler = ProcessSampler(
@@ -189,6 +190,7 @@ def train_stage1(
         hh_k_factor=cfg.data.hh_k_factor,
         feature_stats=feature_stats,
         event_scores=event_scores,
+        augment=tcfg.augment,
     )
     val_sampler = ProcessSampler(
         val_split, nuis, hh_k_factor=cfg.data.hh_k_factor, feature_stats=feature_stats
@@ -354,17 +356,12 @@ def _embed_split(
     """Compute frozen per-event embeddings e_i = t_omega(x_i) once per MC event."""
     model.eval()
     embeddings: dict[str, np.ndarray] = {}
+    source = EventSource(split)
     for proc_name in split.process_names():
-        pool = split.processes[proc_name]
-        n = pool.num_events
-        out = np.empty((n, model.cfg.embed_dim), dtype=np.float32)
-        for start in range(0, n, batch_size):
-            end = min(start + batch_size, n)
-            jf = torch.from_numpy(pool.jet_features[start:end]).to(device)
-            jm = torch.from_numpy(pool.jet_mask[start:end]).to(device)
-            ef = torch.from_numpy(pool.evt_features[start:end]).to(device)
-            emb = model.embedder(jf, jm, ef)
-            out[start:end] = emb.cpu().numpy()
+        out = np.empty((source.num_events(proc_name), model.cfg.embed_dim), dtype=np.float32)
+        for sl, jf, jm, ef in source.iter_inputs(proc_name, batch_size):
+            t = [torch.from_numpy(a).to(device) for a in (jf, jm, ef)]
+            out[sl] = model.embedder(*t).cpu().numpy()
         embeddings[proc_name] = out
     return embeddings
 
@@ -389,13 +386,13 @@ def _build_shape_basis(
         "tes_p": (1.0, math.exp(tes_sigma)),
         "tes_m": (1.0, math.exp(-tes_sigma)),
     }
+    source = EventSource(split, featurizer=feature_stats)
     for pname, pool in split.processes.items():
         n = pool.num_events
         shifted_embs: dict[str, np.ndarray] = {}
         shifted_pass: dict[str, np.ndarray] = {}
         for skey, (sj, st) in shifts.items():
-            raw_s = apply_shape_nuisance_to_raw_jets(pool.raw_jets, pool.jet_mask, sj, st)
-            jf_s, ef_s, pass_w = featurize_raw_jets(raw_s, pool.jet_mask, feature_stats)
+            jf_s, jm_s, ef_s, pass_w = source.inputs(pname, None, shift=(sj, st, 0.0))
             outs = []
             for start in range(0, n, batch_size):
                 end = min(start + batch_size, n)

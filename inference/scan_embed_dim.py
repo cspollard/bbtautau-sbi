@@ -119,10 +119,9 @@ def main() -> None:
             )
 
             import torch
-            sig_pool = splits["train_s1"].processes[splits["train_s1"].signal]
             model = PairsModel(
-                jet_feat_dim=sig_pool.jet_features.shape[-1],
-                evt_feat_dim=sig_pool.evt_features.shape[-1],
+                jet_feat_dim=feature_stats.jet_dim,
+                evt_feat_dim=feature_stats.evt_dim,
                 theta_mean=torch.tensor(prior.mean, dtype=torch.float32),
                 theta_std=torch.tensor(prior.std, dtype=torch.float32),
                 cfg=cfg.model,

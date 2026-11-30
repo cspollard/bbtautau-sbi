@@ -62,7 +62,10 @@ class DataConfig:
     ``hh_k_factor`` multiplies the HH weights (LO -> higher order; the production run uses 3.0).
     ``max_jets`` is the jet count kept per event (padded/truncated; event-level invariants use all
     jets). The four ``*_frac`` fields define the disjoint MC pools (Stage 1 training, Stage 3
-    aggregate training, validation, test), drawn with ``split_seed``.
+    aggregate training, validation, test), drawn with ``split_seed``. ``input_features`` selects the
+    per-event inputs: ``p3`` (default) is the tag bits and whitened (px, py, pz) per jet plus the
+    invariant masses m_bbtt, m_bb, m_tt; ``legacy`` is the earlier 11 per-jet kinematic features and
+    16 hand-built event invariants (configs saved before this option existed load as ``legacy``).
     """
 
     data_dir: Path = DEFAULT_INFERENCE_DIR
@@ -79,6 +82,7 @@ class DataConfig:
     split_seed: int = 42
     backgrounds: tuple[str, ...] = ("top", "ZH", "higgs", "DYbb")
     signal: str = "HH"
+    input_features: str = "p3"
 
     def validate(self) -> None:
         """Check split fractions sum to 1, lumi > 0 and max_jets >= 4 (needed for the 2b+2tau selection)."""
@@ -89,6 +93,8 @@ class DataConfig:
             raise ValueError(f"lumi_pb_inv must be positive, got {self.lumi_pb_inv}")
         if self.max_jets < 4:
             raise ValueError(f"max_jets must be >= 4 for 2b+2tau selection, got {self.max_jets}")
+        if self.input_features not in ("legacy", "p3"):
+            raise ValueError(f"input_features must be 'legacy' or 'p3', got {self.input_features!r}")
 
 
 @dataclass
@@ -131,6 +137,10 @@ class TrainConfig:
 
     seed: int = 123
     device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
+    # Exact symmetry augmentation (random global phi rotation + eta -> -eta flip per event, see
+    # ``features.EventFeaturizer.augment``) of every event-level training sample: Stage 1 sets and
+    # the per-event classifiers. Configs saved before the option existed load with False.
+    augment: bool = True
 
     # Stage 1: PAIRS pretraining on N in {1, M} (default M=2)
     stage1_epochs: int = 30
@@ -248,6 +258,8 @@ class PairsConfig:
         data_dict["data_dir"] = Path(data_dict["data_dir"])
         data_dict["cache_dir"] = Path(data_dict["cache_dir"])
         data_dict["backgrounds"] = tuple(data_dict["backgrounds"])
+        data_dict.setdefault("input_features", "legacy")  # runs saved before the option existed
+        raw["train"].setdefault("augment", False)
         return cls(
             prior=PriorConfig(**raw["prior"]),
             data=DataConfig(**data_dict),

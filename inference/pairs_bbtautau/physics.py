@@ -28,13 +28,20 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
 
 from .config import NuisanceConfig, PriorConfig
-from .data import FeatureStats, SplitDataset, featurize_raw_jets
+from .data import SplitDataset
+from .features import (  # noqa: F401  (apply_shape_nuisance_to_raw_jets re-exported)
+    EventBatch,
+    EventFeaturizer,
+    FeatureStats,
+    apply_shape_nuisance_to_raw_jets,
+    featurize_raw_jets,
+)
 
 
 def hh_reweight_coefficients(kappa_lambda: np.ndarray | float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -274,48 +281,6 @@ class LogNormalNormNuisanceModel(NuisanceModel):
         return False
 
 
-def apply_shape_nuisance_to_raw_jets(
-    raw_jets: np.ndarray,
-    jet_mask: np.ndarray,
-    jes_scale: np.ndarray | float,
-    tes_scale: np.ndarray | float,
-    jer_sigma: np.ndarray | float = 0.0,
-    rng: np.random.Generator | None = None,
-) -> np.ndarray:
-    """Scale jet momenta: JES for non-tau jets, TES for tau jets, plus optional JER smearing.
-
-    Args:
-        raw_jets: (N, J, 6) columns (btag, ctag, tautag, px, py, pz); jet_mask: (N, J) bool.
-        jes_scale, tes_scale: multiplicative scale per set (N,) or scalar.
-        jer_sigma: Gaussian smearing width per set (N,) or scalar; applied only if ``rng`` is given
-            (factor max(0, 1 + sigma * N(0, 1)) per jet).
-
-    Returns a scaled copy of ``raw_jets``.
-    """
-    out = raw_jets.copy()
-    is_b = jet_mask & (out[..., 0] == 1.0)
-    is_tau = jet_mask & (out[..., 2] == 1.0) & (~is_b)
-
-    jes = np.asarray(jes_scale, dtype=np.float32)
-    tes = np.asarray(tes_scale, dtype=np.float32)
-    if jes.ndim == 1:
-        jes = jes[:, None]
-    if tes.ndim == 1:
-        tes = tes[:, None]
-
-    scale = np.where(is_tau, tes, jes)
-    jer = np.asarray(jer_sigma, dtype=np.float32)
-    if rng is not None and np.any(jer > 0.0):
-        if jer.ndim == 1:
-            jer = jer[:, None]
-        smear = np.maximum(0.0, 1.0 + jer * rng.normal(size=scale.shape).astype(np.float32))
-        scale = scale * smear
-
-    scale = scale * jet_mask.astype(np.float32)
-    out[..., 3:6] = out[..., 3:6] * scale[..., None]
-    return out
-
-
 class CombinedNormAndShapeNuisanceModel(LogNormalNormNuisanceModel):
     """Log-normal rate nuisances plus JES/TES/JER shape nuisances.
 
@@ -380,6 +345,148 @@ class EventImportanceSampler(Protocol):
         ...
 
 
+class EventSource:
+    """The one path from a split's MC events to network inputs.
+
+    Every consumer that feeds events to a network (PAIRS samplers, classifiers, reference ratio
+    ensemble, benchmarks) draws and featurises through this class, so input mode, standardisation,
+    shape shifts and symmetry augmentation are handled identically everywhere.
+
+    Args:
+        split: event pools (raw events + cached features, see ``data.SplitProcessPool``).
+        featurizer: ``EventFeaturizer`` producing the inputs; default the split's own (the pools' cached
+            features are then used directly).
+        augment: apply the exact random phi-rotation / eta-flip (``EventFeaturizer.augment``) to every
+            event returned by ``inputs`` / ``draw`` (training only).
+        hh_k_factor: multiplies the HH weights.
+
+    ``weights(proc, kl)`` are the per-event expected yields (HH at kappa_lambda ``kl``, negative weights
+    clamped to 0), ``draw_indices`` draws i.i.d. events from them, ``inputs`` featurises chosen events
+    (optionally JES/TES/JER-shifted, returning the re-selection flag) and ``iter_inputs`` streams a
+    whole pool in batches (unaugmented, for scoring).
+    """
+
+    def __init__(
+        self,
+        split: SplitDataset,
+        featurizer: EventFeaturizer | None = None,
+        augment: bool = False,
+        hh_k_factor: float = 1.0,
+    ) -> None:
+        self.split = split
+        self.signal = split.signal
+        self.backgrounds = split.backgrounds
+        if featurizer is None:  # the split's own (None for hand-built pools: cached features only)
+            featurizer = getattr(next(iter(split.processes.values())), "featurizer", None)
+        self.featurizer = featurizer
+        self.augment = bool(augment)
+        if self.augment and featurizer is None:
+            raise ValueError("augmentation needs a featurizer")
+        self.hh_k_factor = float(hh_k_factor)
+        self._bkg_cdf: dict[str, np.ndarray | None] = {}
+        for b in self.backgrounds:
+            w = np.maximum(split.processes[b].weights[:, 0].astype(np.float64), 0.0)
+            uniform = len(w) == 0 or w.sum() <= 0.0 or bool(np.allclose(w, w[0], rtol=1e-6, atol=0.0))
+            self._bkg_cdf[b] = None if uniform else np.cumsum(w) / w.sum()
+
+    def pool(self, proc: str):
+        return self.split.processes[proc]
+
+    def num_events(self, proc: str) -> int:
+        return self.pool(proc).num_events
+
+    def weights(self, proc: str, kl: float = 1.0) -> np.ndarray:
+        """(n,) float64 expected events per MC event (HH: at kappa_lambda ``kl``, x k-factor, clamped >= 0)."""
+        w = self.pool(proc).weights
+        if proc == self.signal:
+            return compute_hh_weights(w * self.hh_k_factor, mu_hh=1.0, kappa_lambda=kl)
+        return np.maximum(w[:, 0].astype(np.float64), 0.0)
+
+    def draw_indices(
+        self, proc: str, n: int, rng: np.random.Generator, kl: float = 1.0, weights: np.ndarray | None = None
+    ) -> np.ndarray:
+        """``n`` i.i.d. event indices of ``proc`` with probability proportional to ``weights`` (default
+        ``weights(proc, kl)``; uniform if they sum to zero)."""
+        n_ev = self.num_events(proc)
+        if n <= 0:
+            return np.empty(0, dtype=np.int64)
+        if weights is None and proc != self.signal:
+            cdf = self._bkg_cdf[proc]
+        else:
+            w = self.weights(proc, kl) if weights is None else np.maximum(np.asarray(weights, np.float64), 0.0)
+            cdf = None if w.sum() <= 0.0 else np.cumsum(w) / w.sum()
+        if cdf is None:
+            return rng.integers(0, n_ev, size=n, dtype=np.int64)
+        return np.searchsorted(cdf, rng.uniform(0.0, 1.0, size=n), side="right").clip(0, n_ev - 1)
+
+    def events(self, proc: str, idx: np.ndarray | slice | None = None) -> EventBatch:
+        """Raw events ``idx`` of ``proc``."""
+        return self.pool(proc).events(idx)
+
+    def inputs(
+        self,
+        proc: str,
+        idx: np.ndarray | slice | None,
+        rng: np.random.Generator | None = None,
+        shift: tuple[np.ndarray | float, np.ndarray | float, np.ndarray | float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """(jet_feats, jet_mask, evt_feats, passes) for events ``idx`` of ``proc``.
+
+        ``shift`` = (jes, tes, jer) per event or scalar applies the shape nuisances to the raw jets
+        (JER smearing uses ``rng``) and re-runs the 2b+2tau selection; ``passes`` is False for events
+        that fail it (their features are those of all-zero invariants and must get zero weight).
+        Augmentation (``self.augment``) uses ``rng``, which is then required.
+        """
+        if self.augment and rng is None:
+            raise ValueError("augmentation needs an rng")
+        aug = rng if self.augment else None
+        if shift is None:
+            jf, jm, ef = self._cached(proc, idx, aug)
+            return jf, jm, ef, np.ones(len(jm), dtype=bool)
+        if self.featurizer is None:
+            raise ValueError("shape shifts need a featurizer")
+        if rng is None and np.any(np.asarray(shift[2]) > 0.0):
+            raise ValueError("JER smearing needs an rng")
+        batch, ok = self.events(proc, idx).shifted(*shift, rng=rng)
+        jf, jm, ef = self.featurizer(batch, aug)
+        return jf, jm, ef, ok
+
+    def draw(
+        self, proc: str, n: int, rng: np.random.Generator, kl: float = 1.0, weights: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``n`` weighted i.i.d. events of ``proc``: (jet_feats, jet_mask, evt_feats, idx)."""
+        idx = self.draw_indices(proc, n, rng, kl, weights)
+        jf, jm, ef, _ = self.inputs(proc, idx, rng)
+        return jf, jm, ef, idx
+
+    def iter_inputs(self, proc: str, batch_size: int = 8192):
+        """Yield (slice, jet_feats, jet_mask, evt_feats) over the whole pool, unaugmented."""
+        n = self.num_events(proc)
+        for a in range(0, n, batch_size):
+            sl = slice(a, min(a + batch_size, n))
+            jf, jm, ef = self._cached(proc, sl, None)
+            yield sl, jf, jm, ef
+
+    def _cached(self, proc: str, idx, aug: np.random.Generator | None):
+        pool = self.pool(proc)
+        if self.featurizer is None:
+            sel = slice(None) if idx is None else idx
+            return pool.jet_features[sel], pool.jet_mask[sel], pool.evt_features[sel]
+        return self.featurizer.pool_inputs(pool, idx, aug)
+
+    @property
+    def jet_dim(self) -> int:
+        if self.featurizer is None:
+            return int(self.pool(self.signal).jet_features.shape[-1])
+        return self.featurizer.jet_dim
+
+    @property
+    def evt_dim(self) -> int:
+        if self.featurizer is None:
+            return int(self.pool(self.signal).evt_features.shape[-1])
+        return self.featurizer.evt_dim
+
+
 class ProcessSampler:
     """Vectorized event sampler for a single split (train_s1, train_s3, val or test).
 
@@ -387,8 +494,11 @@ class ProcessSampler:
         split: the event pools to sample from.
         nuisance_model: rate / shape nuisances (default: stat-only).
         hh_k_factor: multiplies the HH weights.
-        feature_stats: required for shape nuisances (to re-featurise shifted jets).
+        feature_stats: featurizer for the inputs (default: the split's own, see ``EventSource``).
         event_scores: optional per-event importance scores (see ``EventImportanceSampler``).
+        augment: exact random phi-rotation / eta-flip of every sampled event (training splits only).
+
+    All events are gathered and featurised through ``self.source`` (an ``EventSource``).
 
     Attributes of note: ``bkg_yields`` (expected events per background), ``hh_weights`` (M_hh, 3)
     K-factor-scaled weights in the (kl=1, 0, 2) basis, ``backgrounds``, ``signal``.
@@ -401,11 +511,13 @@ class ProcessSampler:
         hh_k_factor: float = 1.0,
         feature_stats: FeatureStats | None = None,
         event_scores: dict[str, np.ndarray] | None = None,
+        augment: bool = False,
     ) -> None:
         self.split = split
         self.nuisance_model = nuisance_model or StatOnlyNuisanceModel()
         self.hh_k_factor = float(hh_k_factor)
-        self.feature_stats = feature_stats
+        self.source = EventSource(split, featurizer=feature_stats, augment=augment, hh_k_factor=hh_k_factor)
+        self.feature_stats = self.source.featurizer
         self.backgrounds = split.backgrounds
         self.signal = split.signal
         self.event_scores = event_scores
@@ -518,24 +630,7 @@ class ProcessSampler:
         kappa_lambda: float,
         rng: np.random.Generator,
     ) -> np.ndarray:
-        if n_draw <= 0:
-            return np.empty(0, dtype=np.int64)
-        pool = self.split.processes[proc_name]
-        if proc_name == self.signal:
-            w = compute_hh_weights(self.hh_weights, mu_hh=1.0, kappa_lambda=kappa_lambda)
-            w_sum = w.sum()
-            if w_sum <= 0.0:
-                return rng.integers(0, pool.num_events, size=n_draw, dtype=np.int64)
-            cdf = np.cumsum(w) / w_sum
-            return np.searchsorted(cdf, rng.uniform(0.0, 1.0, size=n_draw), side="right").clip(
-                0, pool.num_events - 1
-            )
-        if self.bkg_uniform[proc_name]:
-            return rng.integers(0, pool.num_events, size=n_draw, dtype=np.int64)
-        cdf = self.bkg_cdfs[proc_name]
-        return np.searchsorted(cdf, rng.uniform(0.0, 1.0, size=n_draw), side="right").clip(
-            0, pool.num_events - 1
-        )
+        return self.source.draw_indices(proc_name, n_draw, rng, kl=kappa_lambda)
 
     def _hh_indices_reference(self, kls: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Dense reference HH event sampling: per slot, build the clamped weight vector over all HH events,
@@ -651,6 +746,14 @@ class ProcessSampler:
             iw = p_i / np.maximum(q_i, 1e-12)
         return ev, iw
 
+    def _empty_sets(self, batch_size: int, max_n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        max_jets = self.split.processes[self.signal].jet_mask.shape[1]
+        return (
+            np.zeros((batch_size, max_n, max_jets, self.source.jet_dim), dtype=np.float32),
+            np.zeros((batch_size, max_n, max_jets), dtype=bool),
+            np.zeros((batch_size, max_n, self.source.evt_dim), dtype=np.float32),
+        )
+
     def sample_small_sets_batch(
         self,
         theta: np.ndarray,
@@ -702,14 +805,7 @@ class ProcessSampler:
         # Which process each slot (b, r) belongs to
         proc_ids = (u[..., None] >= cdfs[:, None, :]).sum(axis=-1).clip(0, n_procs - 1)
 
-        sample_pool = self.split.processes[self.signal]
-        max_jets = sample_pool.jet_features.shape[1]
-        f_jet = sample_pool.jet_features.shape[2]
-        f_evt = sample_pool.evt_features.shape[1]
-
-        out_jets = np.zeros((batch_size, max_n, max_jets, f_jet), dtype=np.float32)
-        out_jmask = np.zeros((batch_size, max_n, max_jets), dtype=bool)
-        out_evts = np.zeros((batch_size, max_n, f_evt), dtype=np.float32)
+        out_jets, out_jmask, out_evts = self._empty_sets(batch_size, max_n)
 
         slot_valid = np.arange(max_n)[None, :] < set_sizes[:, None]
         slot_ratios = np.ones((batch_size, max_n), dtype=np.float64)
@@ -728,9 +824,7 @@ class ProcessSampler:
                 slot_ratios[rows, cols] = self.bkg_prop_iw[b][ev_idx]
             else:
                 ev_idx = self._draw_process_indices(b, len(rows), 1.0, rng)
-            out_jets[rows, cols] = pool.jet_features[ev_idx]
-            out_jmask[rows, cols] = pool.jet_mask[ev_idx]
-            out_evts[rows, cols] = pool.evt_features[ev_idx]
+            out_jets[rows, cols], out_jmask[rows, cols], out_evts[rows, cols], _ = self.source.inputs(b, ev_idx, rng)
 
         # Sample HH slots (weighted by kappa_lambda for each specific set)
         hh_pid = n_procs - 1
@@ -738,7 +832,6 @@ class ProcessSampler:
         hh_rows, hh_cols = np.nonzero(mask_hh)
         if len(hh_rows) > 0:
             kls = theta[hh_rows, 1]
-            hh_pool = self.split.processes[self.signal]
             # One flat uniform draw: consumes the rng stream exactly like per-chunk (chunk, 1) draws.
             u_hh = rng.uniform(0.0, 1.0, size=len(hh_rows))
             res = self._hh_indices_analytic(kls, u_hh) if self.hh_analytic else None
@@ -746,9 +839,9 @@ class ProcessSampler:
                 res = self._hh_indices_reference(kls, u_hh)
             ev_indices, hh_iw = res
 
-            out_jets[hh_rows, hh_cols] = hh_pool.jet_features[ev_indices]
-            out_jmask[hh_rows, hh_cols] = hh_pool.jet_mask[ev_indices]
-            out_evts[hh_rows, hh_cols] = hh_pool.evt_features[ev_indices]
+            out_jets[hh_rows, hh_cols], out_jmask[hh_rows, hh_cols], out_evts[hh_rows, hh_cols], _ = (
+                self.source.inputs(self.signal, ev_indices, rng)
+            )
             slot_ratios[hh_rows, hh_cols] = hh_iw
 
         if return_is_weights:
@@ -805,20 +898,22 @@ class ProcessSampler:
         lam_total = np.maximum(bkg_yields_mat.sum(axis=1) + hh_y, 1e-12)
 
         sample_pool = self.split.processes[self.signal]
-        max_jets = sample_pool.jet_features.shape[1]
-        f_jet = sample_pool.jet_features.shape[2]
-        f_evt = sample_pool.evt_features.shape[1]
-
-        out_jets = np.zeros((batch_size, max_n, max_jets, f_jet), dtype=np.float32)
-        out_jmask = np.zeros((batch_size, max_n, max_jets), dtype=bool)
-        out_evts = np.zeros((batch_size, max_n, f_evt), dtype=np.float32)
+        out_jets, out_jmask, out_evts = self._empty_sets(batch_size, max_n)
         use_shape = (
             self.nuisance_model.has_shape_nuisances()
-            and self.feature_stats is not None
             and psi is not None
             and "jes_scale" in psi.values
         )
-        out_raw = np.zeros((batch_size, max_n, max_jets, 6), dtype=np.float32) if use_shape else None
+
+        def _fill(proc: str, rows: np.ndarray, cols: np.ndarray, ev_idx: np.ndarray) -> np.ndarray:
+            """Featurise events ``ev_idx`` of ``proc`` into slots (rows, cols); returns the selection flag."""
+            shift = None
+            if use_shape:
+                v = psi.values
+                shift = (v["jes_scale"][rows], v["tes_scale"][rows], v["jer_scale"][rows])
+            jf, jm, ef, ok = self.source.inputs(proc, ev_idx, rng, shift=shift)
+            out_jets[rows, cols], out_jmask[rows, cols], out_evts[rows, cols] = jf, jm, ef
+            return ok
 
         slot_valid = np.arange(max_n)[None, :] < set_sizes[:, None]
         is_sig = rng.uniform(0.0, 1.0, size=(batch_size, max_n)) < sig_proposal_frac
@@ -849,16 +944,11 @@ class ProcessSampler:
                 else:
                     ev_idx = self._draw_process_indices(b, len(r_sub), 1.0, rng)
                     ev_iw = 1.0
-                out_jmask[r_sub, c_sub] = pool.jet_mask[ev_idx]
-                if use_shape:
-                    out_raw[r_sub, c_sub] = pool.raw_jets[ev_idx]
-                else:
-                    out_jets[r_sub, c_sub] = pool.jet_features[ev_idx]
-                    out_evts[r_sub, c_sub] = pool.evt_features[ev_idx]
+                ok = _fill(b, r_sub, c_sub, ev_idx)
                 mult_b = bkg_yields_mat[r_sub, pid] / max(self.bkg_yields[b], 1e-12)
-                slot_ratios[r_sub, c_sub] = ev_iw * (mult_b * total_bkg_nom) / (
+                slot_ratios[r_sub, c_sub] = np.where(ok, ev_iw * (mult_b * total_bkg_nom) / (
                     (1.0 - sig_proposal_frac) * lam_total[r_sub]
-                )
+                ), 0.0)
 
         # Signal slots drawn from fixed HH envelope q_0 (optionally tilted by defensive IS)
         sig_rows, sig_cols = np.nonzero(slot_valid & is_sig)
@@ -873,12 +963,7 @@ class ProcessSampler:
                     self.hh_env_cdf, rng.uniform(0.0, 1.0, size=len(sig_rows)), side="right"
                 ).clip(0, sample_pool.num_events - 1)
                 ev_iw = 1.0
-            out_jmask[sig_rows, sig_cols] = sample_pool.jet_mask[ev_idx]
-            if use_shape:
-                out_raw[sig_rows, sig_cols] = sample_pool.raw_jets[ev_idx]
-            else:
-                out_jets[sig_rows, sig_cols] = sample_pool.jet_features[ev_idx]
-                out_evts[sig_rows, sig_cols] = sample_pool.evt_features[ev_idx]
+            ok_sig = _fill(self.signal, sig_rows, sig_cols, ev_idx)
 
             w_target = compute_hh_weights(
                 self.hh_weights[ev_idx],
@@ -886,25 +971,10 @@ class ProcessSampler:
                 kappa_lambda=theta[sig_rows, 1],
                 clamp_negative=False,
             ) * hh_mults[sig_rows]
-            slot_ratios[sig_rows, sig_cols] = ev_iw * (w_target * self.hh_env_sum) / (
+            # Events no longer passing the 2b+2tau selection after JES/TES/JER shifts have zero acceptance
+            slot_ratios[sig_rows, sig_cols] = np.where(ok_sig, ev_iw * (w_target * self.hh_env_sum) / (
                 sig_proposal_frac * self.hh_env_weights[ev_idx] * lam_total[sig_rows]
-            )
-
-        if use_shape and out_raw is not None:
-            v_r, v_c = np.nonzero(slot_valid)
-            shifted_raw = apply_shape_nuisance_to_raw_jets(
-                out_raw[v_r, v_c],
-                out_jmask[v_r, v_c],
-                jes_scale=psi.values["jes_scale"][v_r],
-                tes_scale=psi.values["tes_scale"][v_r],
-                jer_sigma=psi.values["jer_scale"][v_r],
-                rng=rng,
-            )
-            jf_s, ef_s, pass_w = featurize_raw_jets(shifted_raw, out_jmask[v_r, v_c], self.feature_stats)
-            out_jets[v_r, v_c] = jf_s
-            out_evts[v_r, v_c] = ef_s
-            # Events no longer passing the 2b+2tau tag selection after JES/TES/JER shifts have zero acceptance
-            slot_ratios[v_r, v_c] = np.where(pass_w, slot_ratios[v_r, v_c], 0.0)
+            ), 0.0)
 
         iw_weights = np.prod(slot_ratios, axis=1).astype(np.float32)
         return (
