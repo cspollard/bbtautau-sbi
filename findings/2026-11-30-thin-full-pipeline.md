@@ -140,10 +140,32 @@ Prior-averaged coverage is in `metrics.py` (`compute_empirical_coverage_2d_hpd`,
   - An earlier draft blamed too few cached sets. That was wrong: Stage 3 trains on fresh on-the-fly sets.
 - **Did thin mode help downstream?** This run cannot say. There is no smeared full-pipeline baseline from a non-thin Stage 1. The probe ordering (thin > 50/50 > split) plus the constant 0.2 head loss predicts PAIRS of about 1.1 for 50/50, but that run was not done.
 
+## Stage 3 without the MC-weight bootstrap (`p3_thin_s23_noboot`, 2026-12-01)
+Same Stage 1 embedding and Stage 3 settings as above, plus `--no-stage2-mc-bootstrap`. Code unchanged (`9938b26`).
+
+| | bootstrap (`p3_thin_s23`) | no bootstrap |
+|---|---|---|
+| final train / val NLL | 2.33 / 2.49 | 2.24 / 2.60 |
+| test NLL (cached sets) | 2.616 | 2.785 |
+| ACAUC 2D / μ / κλ (cached sets) | 0.076 / 0.044 / 0.077 | 0.107 / 0.073 / 0.101 |
+| PAIRS simple / prof / marg / q0 | 1.47 / 1.47 / 1.47 / 1.43 | 1.39 / 1.39 / 1.31 / 1.36 |
+| PAIRS Z0 nominal, `z0_comparison` | 1.45 [0.16, 2.57] | 1.38 [0.31, 2.41] |
+| PAIRS Z0 under ±1σ shifts, naive calibration | 0.84–1.70 | 1.16–1.42 |
+| false-positive P(Z>2) under ±1σ shifts | 0.9–3.9% | 0.8–3.6% |
+| `test` pool: cov68 2D / ACAUC 2D | 0.575 / 0.068 | 0.527 / 0.100 |
+| `train_s3` pool: cov68 2D / ACAUC 2D | 0.706 / 0.018 | 0.669 / 0.011 |
+| `train_s3`+boot pool: cov68 2D / ACAUC 2D | 0.674 / 0.003 | 0.631 / 0.030 |
+
+- **The bootstrap does not cost PAIRS power; removing it costs about 0.07–0.16 in Z0.** The hypothesis that the per-event bootstrap handicaps PAIRS in the thin-MC signal tail is not supported. The differences are within the per-set bands, but every ladder entry moves the same way.
+- **Without the bootstrap Stage 3 overfits the `train_s3` templates more.** The train–val gap grows from 0.15 to 0.36, and held-out NLL and coverage both get worse. The bootstrap acts as a regulariser against memorising the finite training pool.
+- Without the bootstrap the head is calibrated on its own pool without bootstrap (ACAUC 0.011), as expected, and overconfident on the bootstrapped one.
+- Nuisance robustness is similar; the no-bootstrap Z0 spread across shifts is a little narrower. One seed per setting.
+- **Conclusion:** keep the bootstrap. The held-out undercoverage needs a model of pool-to-pool MC variation, not less MC-stat modelling. A candidate is a bootstrap with variance 2 (approximating σ_train² + σ_test²), or resampling the event pool per epoch.
+
 ## Next steps (not run)
 - A smeared full-pipeline baseline from a non-thin Stage 1 (for example `p3_refis50_sm_mu15`) to measure the downstream gain directly.
 - Improve the embedding: unsmeared thin run (like-for-like with `p3_aug_mu15`), μ₀ scan, longer Stage 1 or legacy inputs with thin mode.
-- Stage 3 without the MC-weight bootstrap, to measure its cost in Z0 and its effect on held-out coverage.
+- Done: Stage 3 without the bootstrap (section above). Possible follow-up: an inflated-variance bootstrap aimed at held-out coverage.
 - Run the event-pool coverage check for the binned fit.
 - A toy-calibrated κλ exclusion test for PAIRS against the binned fit.
 
