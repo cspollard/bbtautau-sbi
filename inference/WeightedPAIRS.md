@@ -43,6 +43,7 @@ Unlike a post-hoc Gaussian covariance perturbation on $\bar{T}$ alone, Poisson-s
 - Real collider data has **zero** MC-stat uncertainty; only the MC templates carry $\sum_{i \in \text{train}} w_i^2$.
 - Applying $m_i \sim \mathrm{Poisson}(1)$ during Stage 2/3 training on `train_s3` yields posteriors calibrated against `train_s3` MC-template uncertainty when evaluated on real data (or a high-$L_{\text{eff}}$ test pool).
 - If `test` is itself a small finite MC split ($L_{\text{eff, test}} \lesssim L$), `train_s3` vs. `test` has total variance $\sigma_{\text{train}}^2 + \sigma_{\text{test}}^2$, so expanding low-$L_{\text{eff}}$ test pools (`DYbb`, `top`, `ZH`) remains important.
+- Measured on `p3_thin_s23` (`run_coverage_pools.py`, [findings/2026-11-30-thin-full-pipeline.md](../findings/2026-11-30-thin-full-pipeline.md)): coverage is nominal on `train_s3` sets with bootstrap (ACAUC 0.003), but the posterior undercovers on the held-out `test` pool (68% coverage 0.575).
 
 ---
 
