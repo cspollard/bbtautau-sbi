@@ -1,16 +1,23 @@
-"""PAIRS vs binned (nominal-only classifier): calibrated 68%/95% kl intervals at mu = 1 for fixed +30% shifts.
+"""Example kl posteriors and calibrated 68% intervals for a few datasets (PAIRS vs nominal-only-classifier fit).
 
-Modes: nominal; ttbar +30%; DYbb +30% (others nominal). Belt calibrated at the same mode (test pool), validated on the val pool.
-Outputs: <output-dir>/kl_belt_shifts/kl_belt_shifts.json
+Builds the ttbar+30% belt (TEST pool, --n-cal toys per true kl; same construction as run_kl_belt_shifts.py), then
+draws N_EX = 3 datasets from the VAL pool at each true kl in {-2, 1, 3} (mu = 1, ttbar x1.3, other nuisances
+nominal) and plots the conditional posterior of each dataset with its calibrated 68% set shaded. Rows: PAIRS,
+nominal-only classifier (binned_marg). The datasets are the first draws of the seeded generator, not selected.
 
-Original docstring:
+Requires (inputs):
+  <output-dir>/checkpoints/config.json and stage3_best.pt  (the trained PAIRS run; written by run_pipeline.py; the
+      results in findings/2026-12-09-kl-belt-intervals.md use outputs/mu15_lr3) and the cached MC processes of its data config.
+  The legacy NominalClassifier (the "nominal-only classifier": SM-trained score) is trained in-process, ~60 s,
+  seed 321 (--seed); it is not saved, so reruns retrain it (MPS training need not be bit-for-bit reproducible).
 
-Same belt construction as run_kl_belt.py (HPD-level of the truth, per-kl_true quantile over toys), applied to
-three statistics: PAIRS (flow), binned_marg (nuisance-marginalised over R prior draws), binned_nom (nominal templates).
-Calibration toys on the TEST pool, validation toys on the VAL pool. Nuisances: (prior) drawn from the prior; (ttbar30) ttbar +30%.
-Outputs (<output-dir>/kl_belt_cmp/): kl_belt_cmp.json, kl_belt_cmp.png
+Outputs (<output-dir>/kl_examples/):
+  kl_examples.png   2 x 3 grid of example posteriors (no data file is written)
+Defaults: --n-cal 300 (the belt is therefore noisier than in run_kl_belt_shifts.py), --n-draws 256.
+Runtime ~3 min on MPS (measured: 175 s).
 
-Example: cd inference && uv run python run_kl_belt_cmp.py --device mps --output-dir outputs/mu15_lr3
+Example: cd inference && uv run python run_kl_examples.py --device mps --output-dir outputs/mu15_lr3 > outputs/mu15_lr3/kl_examples.log
+Finding: findings/2026-12-09-kl-belt-intervals.md
 """
 from __future__ import annotations
 

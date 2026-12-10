@@ -2,7 +2,7 @@
 
 Status: current.  
 Run: `mu15_lr3` (legacy inputs, no detector smearing; the smeared `p3_thin_s23` was not used here).  
-Code: `audit-fixes` on top of `7a5f3bd`; `run_kl_belt.py`, `run_kl_belt_cmp.py`, `run_kl_belt_shifts.py`, `run_kl_binning_ablation.py`, `run_kl_examples.py`, `run_kl_posteriors.py` (all added with this finding). `run_z0_kl_nuis.py` was started and stopped before finishing, so it is untested and not part of any result.
+Code: `audit-fixes` on top of `7a5f3bd`; `run_kl_belt.py`, `run_kl_belt_cmp.py`, `run_kl_belt_shifts.py`, `make_kl_grant_figure.py`, `run_kl_binning_ablation.py`, `run_kl_profiled_forecast.py`, `check_classifier_bin_calibration.py`, `run_kl_examples.py`, `run_kl_posteriors.py` (all added with this finding; script-to-output table in `inference/README.md`). `run_z0_kl_nuis.py` was started and stopped before finishing, so it is untested and not part of any result.
 
 **Question.** What κλ sensitivity does PAIRS give at μ = 1, with calibrated coverage, compared with a binned fit built on a classifier trained at the SM point only? Does it survive ±30% rate shifts in ttbar or Drell-Yan (DYbb)? The earlier κλ coverage tests marginalised over μ and were hard to interpret.
 
@@ -37,10 +37,14 @@ Earlier comparison run (`run_kl_belt_cmp.py`, 600 / 400 toys, 8 points including
 - **Scope.** μ fixed at 1; one nuisance shifted at a time, +30% only; |κλ| ≤ 3; one trained model and one pair of MC pools; legacy inputs without smearing. With μ free the κλ posterior is much broader (the 20-dataset comparison in `run_kl_posteriors.py` gave 68% widths of 2.6–3.9 for PAIRS and 5–6 for the binned fits, with poor coverage for both).
 - Lengths are on a 0.25 grid; per-point coverage has about ±0.03 from the validation toys plus a similar belt noise.
 
+## Added checks (2026-12-10)
+- **Profiled binned fit** (`run_kl_profiled_forecast.py`, Asimov, constraints centred on the true shifted values): mean 68% length over |κλ| ≤ 3 is 4.1 / 4.1 / 4.2 for nominal / ttbar +30% / DYbb +30% (stat-only with nuisances fixed at truth: 3.5 / 3.6 / 3.5; 95%: 7.4 / 7.2 / 7.9). The profiled fit does not degrade under the shifts, unlike the marginalised baseline (3.57 / 4.38 / 6.12), so the growth of the ratio from 2.0 to 3.3× is a marginalisation and belt artefact; a profiled baseline gives about 2.2–2.3× against PAIRS in all three settings. The Asimov and the toy-belt lengths are different quantities, so cross-column comparisons are good to roughly 10–15%. A toy-based Neyman belt for the profiled fit has not been run (about 0.06 s per fit, hours without batching).
+- **Classifier calibration** (`check_classifier_bin_calibration.py`, train_s3 pool, 8 bins): actual s/(s+b) over the score-implied value is 0.73–1.25 per bin at the SM with nominal backgrounds (the top bin over-predicts signal by 27%), about 0.4× at κλ = 3 (mostly a rescale), and 7.3 falling to 1.2 across bins at κλ = −2 (the score ranks that signal wrongly). It barely changes under ttbar or DYbb +30%. This is about optimality, not validity: the binned fit recomputes its templates under each hypothesis. It explains why an SM-trained score loses information away from the SM.
+
 ## Open questions
 - A κλ-aware classifier baseline (and, separately, a profiled binned fit); the strongest challenge to the "about 2×" claim.
 - A direct luminosity-equivalent measurement (baseline at 2, 4, 8× luminosity).
 - Repeat on the smeared thin-embedding run (`p3_thin_s23`), which has worse held-out calibration (ACAUC 0.076 against 0.03 for `mu15_lr3`).
 - Whether the belt-calibrated sets hold up on a third MC pool, and why coverage is low at κλ ≈ 0–2.5 on the VAL pool.
 
-Outputs (git-ignored): `inference/outputs/mu15_lr3/{kl_belt, kl_belt_cmp, kl_belt_shifts, kl_binning_ablation, kl_examples, kl_posteriors}/`. The grant figure is `kl_belt_shifts/kl_sensitivity_grant.{png,pdf}`, drawn from `kl_belt_shifts.json`.
+Outputs (git-ignored): `inference/outputs/mu15_lr3/{kl_belt, kl_belt_cmp, kl_belt_shifts, kl_binning_ablation, kl_profiled_forecast, classifier_bin_calibration, kl_examples, kl_posteriors}/`. The grant figure is `kl_belt_shifts/kl_sensitivity_grant.{png,pdf}`, made by `make_kl_grant_figure.py` from `kl_belt_shifts.json` (which `run_kl_belt_shifts.py` writes).

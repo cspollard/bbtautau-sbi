@@ -1,15 +1,31 @@
-"""Neyman-calibrated kl intervals at mu = 1 from the PAIRS posterior (HPD-level belt built from toys).
+"""Neyman-calibrated kl intervals at mu = 1 from the PAIRS posterior alone (HPD-level belt built from toys).
 
-Statistic per toy: h = posterior mass of the conditional density p(kl | mu=1, data) (flat kl grid) at least as
-high as at the true kl (the HPD level of the truth). A nominal alpha HPD set has coverage P(h <= alpha). The belt
-stores, for each true kl on a coarse grid, the alpha-quantile a_cal(kl) of h over toys; the calibrated set for
-real data is {kl : h(kl) <= a_cal(kl)} (coverage alpha by construction at every true kl).
+Statistic per toy: h = posterior mass of the conditional density p(kl | mu = 1, data) (flat kl grid, 61 points,
+kl in [-5, 10]) at least as high as at the true kl (the HPD level of the truth). A nominal alpha HPD set has
+coverage P(h <= alpha). The belt stores, for each true kl, the alpha-quantile a_cal(kl) of h over toys; the
+calibrated set for data is {kl : h(kl) <= a_cal(kl)} (coverage alpha by construction at every true kl).
 
-Calibration toys: TEST pool. Validation toys: independent VAL pool (different MC events), so pool-to-pool
-MC noise shows up as residual miscoverage. Nuisances: (a) rate multipliers drawn from their prior,
-(b) ttbar fixed at +30% with the others nominal. Belts: prior-nuisance belt (applied to both) and a ttbar+30% belt.
+Toys: calibration toys on the TEST pool, validation toys on the independent VAL pool (different MC events), so
+pool-to-pool MC noise shows up as residual miscoverage. Nuisance settings: "prior" (rate multipliers drawn from
+their priors, --group toys per draw) and "ttbar30" (ttbar rate x1.3, others nominal). Validation is done for
+both data settings against the uncalibrated HPD set, the prior-nuisance belt and the ttbar+30% belt.
+True kl: 13 points in [-5, 10] plus {-1, 1, 2.4, 5, 8}. Levels 0.68 and 0.95.
 
-Example: cd inference && uv run python run_kl_belt.py --device mps --output-dir outputs/mu15_lr3
+Requires (inputs):
+  <output-dir>/checkpoints/config.json and stage3_best.pt  (the trained PAIRS run; written by run_pipeline.py; the
+      results in findings/2026-12-09-kl-belt-intervals.md use outputs/mu15_lr3) and the cached MC processes of its data config.
+  The legacy NominalClassifier (the "nominal-only classifier": SM-trained score) is trained in-process, ~60 s,
+  seed 321 (--seed); it is not saved, so reruns retrain it (MPS training need not be bit-for-bit reproducible).
+
+Outputs (<output-dir>/kl_belt/):
+  kl_belt.json   validation coverage and median set length per (data setting, true kl, level, uncal/belt)
+  belt.npz       the belts (a_cal per true kl, mode and level) and the grids
+  kl_belt.png    coverage and length vs true kl, 68% sets
+Also provides hpd_level(), imported by the other run_kl_*.py scripts.
+Defaults: --n-cal 500, --n-val 300 toys per true kl. Runtime ~16 min on MPS (measured: 959 s).
+
+Example: cd inference && uv run python run_kl_belt.py --device mps --output-dir outputs/mu15_lr3 > outputs/mu15_lr3/kl_belt.log
+Finding: findings/2026-12-09-kl-belt-intervals.md
 """
 from __future__ import annotations
 

@@ -1,11 +1,25 @@
-"""kl posteriors at mu = 1 for chosen kl and normalisation perturbations: PAIRS vs binned fits.
+"""kl posteriors with mu free, at mu = 1 truth, for chosen kl and a +30% ttbar shift: PAIRS vs binned fits.
 
-PAIRS: amortised flow posterior (marginal over nuisances via its training prior).
-binned_nom: nominal-template binned likelihood (no nuisance treatment).
-binned_marg: binned likelihood marginalised over R prior draws of the rate nuisances (R large).
-Flat prior on the (mu, kl) grid; kl marginal = sum over mu.
+NOT calibrated and not conditioned on mu: the kl marginal sums over the (mu, kl) grid (41 x 61, flat prior), which
+mixes in the mu-kl yield degeneracy. Kept as the first exploratory comparison; the calibrated, fixed-mu results are
+in run_kl_belt*.py. Truths: kl in {-1, 1, 5, 8} x {nominal, ttbar x1.3}, --n-sets datasets each (default 20).
+Methods: pairs (flow), binned_nom, binned_marg (--n-draws prior draws). Reports the median 68% width and the
+coverage of the true kl by the central 68% interval, and plots the mean posterior over datasets.
 
-Example: cd inference && uv run python run_kl_posteriors.py --device mps --output-dir outputs/mu15_lr3
+Requires (inputs):
+  <output-dir>/checkpoints/config.json and stage3_best.pt  (the trained PAIRS run; written by run_pipeline.py; the
+      results in findings/2026-12-09-kl-belt-intervals.md use outputs/mu15_lr3) and the cached MC processes of its data config.
+  The legacy NominalClassifier (the "nominal-only classifier": SM-trained score) is trained in-process, ~60 s,
+  seed 321 (--seed); it is not saved, so reruns retrain it (MPS training need not be bit-for-bit reproducible).
+
+Outputs (<output-dir>/kl_posteriors/):
+  kl_posteriors.npz   kl grid and the per-dataset kl-marginal densities, per configuration and method
+  kl_posteriors.json  median 68% width and coverage per configuration and method
+  kl_posteriors.png   mean posteriors, 2 x 4 grid
+Runtime ~2 min on MPS (measured: 102 s). With 20 sets, coverage values have an uncertainty of about +-0.1.
+
+Example: cd inference && uv run python run_kl_posteriors.py --device mps --output-dir outputs/mu15_lr3 > outputs/mu15_lr3/kl_posteriors.log
+Finding: findings/2026-12-09-kl-belt-intervals.md (only mentioned as the uncalibrated mu-free comparison)
 """
 from __future__ import annotations
 

@@ -1,16 +1,26 @@
-"""PAIRS vs binned (nominal-only classifier): calibrated 68%/95% kl intervals at mu = 1 for fixed +30% shifts.
+"""PAIRS vs the nominal-only-classifier binned fit: calibrated kl intervals at mu = 1 for fixed +30% rate shifts.
 
-Modes: nominal; ttbar +30%; DYbb +30% (others nominal). Belt calibrated at the same mode (test pool), validated on the val pool.
-Outputs: <output-dir>/kl_belt_shifts/kl_belt_shifts.json
+This is the run behind the grant figure (see make_kl_grant_figure.py). Modes (rate multipliers; every other
+nuisance nominal and fixed): "nominal"; "ttbar+30%" (top x1.3); "DY+30%" (DYbb x1.3). For each mode the belt is
+calibrated at that mode on TEST-pool toys and validated on the VAL pool (data and belt share the mode).
+Statistics: pairs and binned_marg (same definitions as run_kl_belt_cmp.py; binned_nom is omitted).
+True kl: -3, -2, -1, 0, 1, 2, 3. Levels 0.68, 0.95. The nominal mode is the control that separates "nuisance
+fixed" from "shifted" effects: a belt calibrated with the nuisance known is shorter than one calibrated over the
+nuisance prior.
 
-Original docstring:
+Requires (inputs):
+  <output-dir>/checkpoints/config.json and stage3_best.pt  (the trained PAIRS run; written by run_pipeline.py; the
+      results in findings/2026-12-09-kl-belt-intervals.md use outputs/mu15_lr3) and the cached MC processes of its data config.
+  The legacy NominalClassifier (the "nominal-only classifier": SM-trained score) is trained in-process, ~60 s,
+  seed 321 (--seed); it is not saved, so reruns retrain it (MPS training need not be bit-for-bit reproducible).
 
-Same belt construction as run_kl_belt.py (HPD-level of the truth, per-kl_true quantile over toys), applied to
-three statistics: PAIRS (flow), binned_marg (nuisance-marginalised over R prior draws), binned_nom (nominal templates).
-Calibration toys on the TEST pool, validation toys on the VAL pool. Nuisances: (prior) drawn from the prior; (ttbar30) ttbar +30%.
-Outputs (<output-dir>/kl_belt_cmp/): kl_belt_cmp.json, kl_belt_cmp.png
+Outputs (<output-dir>/kl_belt_shifts/):
+  kl_belt_shifts.json   per (mode, true kl, method, level): coverage, median set length, uncalibrated coverage
+  (no figure; make_kl_grant_figure.py draws it from this json)
+Defaults: --n-cal 800, --n-val 500, --n-draws 256. Runtime ~19 min on MPS (measured: 1123 s).
 
-Example: cd inference && uv run python run_kl_belt_cmp.py --device mps --output-dir outputs/mu15_lr3
+Example: cd inference && uv run python run_kl_belt_shifts.py --device mps --output-dir outputs/mu15_lr3 > outputs/mu15_lr3/kl_belt_shifts.log
+Finding: findings/2026-12-09-kl-belt-intervals.md
 """
 from __future__ import annotations
 

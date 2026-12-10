@@ -1,17 +1,27 @@
 """Binning ablation for the nuisance-marginalised binned fit: calibrated 68% kl-interval length at mu = 1.
 
-Same belt procedure as run_kl_belt_cmp.py (prior nuisances only), PAIRS omitted; one shared set of toys is scored
-with several binned-fit configurations (number of bins, MC-error merging).
+Same belt procedure as run_kl_belt_cmp.py with prior-drawn nuisances only and PAIRS omitted. One shared set of
+toys (TEST pool for the belt, VAL pool for validation) is scored with six binned-fit configurations
+(requested bins, background-MC-error merge, min expected events per bin):
+  5 / 10 / 25 / 50 requested bins with merging (3 / 5 / 8 / 13 effective bins),
+  25 and 50 requested bins without MC-error merging (18 and 50 effective bins).
+Tests whether the choice of binning in ln(1 + (S/B) p_s/p_b) limits the baseline. True kl: -3, -2, -1, 0, 1, 2, 3
+(68% sets only).
 
-Outputs: <output-dir>/kl_binning_ablation/ablation.json
-#
+Requires (inputs):
+  <output-dir>/checkpoints/config.json and stage3_best.pt  (the trained PAIRS run; written by run_pipeline.py; the
+      results in findings/2026-12-09-kl-belt-intervals.md use outputs/mu15_lr3) and the cached MC processes of its data config.
+  The legacy NominalClassifier (the "nominal-only classifier": SM-trained score) is trained in-process, ~60 s,
+  seed 321 (--seed); it is not saved, so reruns retrain it (MPS training need not be bit-for-bit reproducible).
 
-Same belt construction as run_kl_belt.py (HPD-level of the truth, per-kl_true quantile over toys), applied to
-three statistics: PAIRS (flow), binned_marg (nuisance-marginalised over R prior draws), binned_nom (nominal templates).
-Calibration toys on the TEST pool, validation toys on the VAL pool. Nuisances: (prior) drawn from the prior; (ttbar30) ttbar +30%.
-Outputs (<output-dir>/kl_belt_cmp/): kl_belt_cmp.json, kl_belt_cmp.png
+Outputs (<output-dir>/kl_binning_ablation/):
+  ablation.json   per configuration: effective number of bins, per-kl set length and coverage, means
+Defaults: --n-cal 400, --n-val 300, --n-draws 256. Runtime ~6 min on MPS (measured: 361 s).
+Note: the same 25-bin configuration gave a mean length of 4.68 here and 5.82 in run_kl_belt_cmp.py (different
+toys and toy counts), i.e. run-to-run noise of about 1 in length.
 
-Example: cd inference && uv run python run_kl_belt_cmp.py --device mps --output-dir outputs/mu15_lr3
+Example: cd inference && uv run python run_kl_binning_ablation.py --device mps --output-dir outputs/mu15_lr3 > outputs/mu15_lr3/kl_binning_ablation.log
+Finding: findings/2026-12-09-kl-belt-intervals.md
 """
 from __future__ import annotations
 

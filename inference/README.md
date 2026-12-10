@@ -46,6 +46,24 @@ The defaults of `run_pipeline.py` are not representative of this setting (see [`
 | `check_llr_embedding.py` | Cheap check that the frozen Stage 1 embedding retains the 1-event LLR | module docstring / `--help` |
 | `scan_embed_dim.py` | Sweep the embedding dimension l | module docstring / `--help` |
 
+### κλ interval scripts (finding: [`../findings/2026-12-09-kl-belt-intervals.md`](../findings/2026-12-09-kl-belt-intervals.md))
+
+All take `--output-dir outputs/mu15_lr3` (the trained PAIRS run: `checkpoints/config.json`, `stage3_best.pt`) and `--device mps`, train the legacy nominal-only classifier in-process (~60 s, seed 321), and write to a subfolder of the output dir. Run them one at a time (about 8 GB peak was seen for `run_z0_map.py`; the others were not measured). Documented in each module docstring.
+
+| Script | Produces (`outputs/mu15_lr3/...`) | Runtime (MPS) | Used for |
+| :--- | :--- | :--- | :--- |
+| `run_kl_belt.py` | `kl_belt/{kl_belt.json, belt.npz, kl_belt.png}` | ~16 min | PAIRS-only belt over true κλ ∈ [−5, 10]; uncalibrated vs calibrated coverage; prior-edge failures |
+| `run_kl_belt_cmp.py` | `kl_belt_cmp/{kl_belt_cmp.json, kl_belt_cmp.png}` | ~12 min | PAIRS vs `binned_marg` vs `binned_nom` at |κλ| ≤ 3, prior nuisances and ttbar +30% |
+| `run_kl_belt_shifts.py` | `kl_belt_shifts/kl_belt_shifts.json` | ~19 min | nominal / ttbar +30% / Drell-Yan +30% belts (data behind the grant figure) |
+| `make_kl_grant_figure.py` | `kl_belt_shifts/kl_sensitivity_grant.{png,pdf}` (`--lambda-axis`: `lambda_sensitivity_grant.*`) | seconds | grant figure, from `kl_belt_shifts.json` |
+| `run_kl_binning_ablation.py` | `kl_binning_ablation/ablation.json` | ~6 min | does the binning limit the baseline? (no) |
+| `run_kl_profiled_forecast.py` | `kl_profiled_forecast/forecast.json` | ~1.5 min | Asimov forecast of the nuisance-profiled binned fit (best case for the baseline) |
+| `check_classifier_bin_calibration.py` | `classifier_bin_calibration/calibration.json` | ~1.5 min | per-bin calibration of the SM-trained score at other κλ and backgrounds |
+| `run_kl_examples.py` | `kl_examples/kl_examples.png` | ~3 min | example posteriors and calibrated 68% sets |
+| `run_kl_posteriors.py` | `kl_posteriors/{kl_posteriors.npz, .json, .png}` | ~2 min | early exploratory μ-free κλ posteriors (not calibrated) |
+
+To reproduce the grant figure: `run_kl_belt_shifts.py`, then `make_kl_grant_figure.py`. Logs go to `outputs/mu15_lr3/<script>.log` when redirected.
+
 ## Layout of `pairs_bbtautau/`
 
 | Module | Role |
