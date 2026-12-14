@@ -7,8 +7,11 @@ Compared methods: **baseline** = an S-vs-B classifier trained once at κλ = 1 a
 
 **PAIRS gives about 1.5× shorter coverage-matched 68% κλ intervals at μ = 1 than a binned template fit on an SM-trained classifier with nuisances profiled (1.5× with the nuisances known and 1.5–1.7× under a prior-predictive calibration; individual baseline classifiers range 1.3–1.7×; two independent PAIRS trainings and MC pool splits), and up to 2.5× under a worst-case (supremum) calibration.** The primary question is the self-coupling κλ, with HH production taken as present; SM discovery (Z0 1.9 vs 1.8, no gain) is secondary and not the target.
 
+![grant figure](figures/PAIRSvsClassifier/kl_grant_matched.png)
+*Grant figure ([PDF](figures/PAIRSvsClassifier/kl_grant_matched.pdf)). Coverage-matched 68% κλ interval length vs true κλ (μ = 1) for PAIRS and an SM-trained, nuisance-profiled S-vs-B classifier fit, with rates nominal, ttbar +30% and DYbb +30%. Both are toy-based Neyman-belt intervals calibrated at the panel's rate setting, with the belt level set so mean validation coverage is 0.68 for each. Baseline: mean of 5 classifier seeds, band = min–max; PAIRS: one trained model (first pool; 400 calibration / 300 validation toys per point). Mean length over κλ ∈ [−3, 3] (PAIRS / baseline, ratio): nominal 1.84 / 2.90 (1.6×), ttbar +30% 2.01 / 2.94 (1.5×), DYbb +30% 2.00 / 3.62 (1.8×). `run_kl_matched.py --modes "nominal,ttbar+30%,DY+30%" --clf-seed 1..5` → `make_kl_grant_figure_matched.py`.*
+
 ![summary](figures/PAIRSvsClassifier/kl_summary.png)
-*Headline figure ([PDF](figures/PAIRSvsClassifier/kl_summary.pdf)). Left: mean 68% κλ belt length vs true κλ (μ = 1), PAIRS vs the profiled baseline, nominal rates and supremum over the 3×3 rate grid (first pool, baseline classifier seed 1; PAIRS belts not coverage-corrected, so use the right panel for ratios). Right: coverage-matched length ratio (profiled baseline / PAIRS), bars = replicate with 5 baseline classifiers, dashes = first pool: 68% 1.49 ± 0.13 / 1.53 ± 0.13 (nominal ψ / prior-predictive), 95% 1.39 ± 0.05 / 1.56 ± 0.08.*
+*Summary figure ([PDF](figures/PAIRSvsClassifier/kl_summary.pdf)). Left: mean 68% κλ belt length vs true κλ (μ = 1), PAIRS vs the profiled baseline, nominal rates and supremum over the 3×3 rate grid (first pool, baseline classifier seed 1; PAIRS belts not coverage-corrected, so use the right panel for ratios). Right: coverage-matched length ratio (profiled baseline / PAIRS), bars = replicate with 5 baseline classifiers, dashes = first pool: 68% 1.49 ± 0.13 / 1.53 ± 0.13 (nominal ψ / prior-predictive), 95% 1.39 ± 0.05 / 1.56 ± 0.08.*
 
 Mean length of the calibrated 68% κλ interval over true κλ ∈ {−3,…,3} (same toys, same Neyman belt for all statistics; 400 calibration / 300 validation toys per point):
 
@@ -155,8 +158,7 @@ Reading of A′: with κλ not a parameter, PAIRS matches the SM-trained classif
 ![attribution](figures/PAIRSvsClassifier/attribution.png)
 *Fig. 0b. Attribution ([PDF](figures/PAIRSvsClassifier/attribution.pdf); `make_attribution_figure.py` from the `z0_map.json` / `kl_matched.json` of `mu15_lr3`, `abl_klfixed`, `abl_mu_only`, `abl_nonuis`).*
 
-![κλ intervals under ±30% rates](figures/PAIRSvsClassifier/kl_sensitivity_grant_shifts.png)
-*Fig. 1 ([PDF](figures/PAIRSvsClassifier/kl_sensitivity_grant_shifts.pdf)). Calibrated 68% κλ interval length vs true κλ (μ = 1), ttbar +30% and DYbb +30%, PAIRS vs the (marginalised) baseline; `run_kl_belt_shifts.py` → `make_kl_grant_figure.py` (earlier-recipe, marginalised baseline and uncorrected PAIRS lengths, so its ratios (2.2–3.3×) are superseded by the headline; kept as the shifted-rate illustration).*
+*Fig. 1 is the grant figure at the top of §1 (the earlier version, from `run_kl_belt_shifts.py` with a marginalised baseline and uncorrected PAIRS lengths, is superseded and removed).*
 
 ![example posteriors](figures/PAIRSvsClassifier/kl_examples.png)
 *Fig. 2 ([PDF](figures/PAIRSvsClassifier/kl_examples.pdf), raster-embedded). Example κλ posteriors and calibrated 68% sets, ttbar +30% (`run_kl_examples.py`): PAIRS (top) single-peaked, baseline (bottom) often two-humped with disjoint sets.*
@@ -173,6 +175,6 @@ Reading of A′: with κλ not a parameter, PAIRS matches the SM-trained classif
 5. **Luminosity equivalent** is unmeasured (rerun the baseline at 2, 4, 8× luminosity until its length matches PAIRS); a length ratio r does not translate to r² here (non-parabolic likelihood).
 6. **Smeared `p3` inputs** (`p3_thin_s23`): PAIRS has worse held-out calibration there (ACAUC 0.076 vs 0.03); not repeated.
 7. **Stage 1 importance-sampling coupling.** PAIRS Stage 1 (`stage1_clf_is = True`) uses a separate, shorter-trained SM classifier for defensive sampling. It is unbiased in principle but couples the two setups; an ablation (rerun without `--stage1-clf-is`) has not been run.
-8. **Refresh of the grant figure and salient plots: done for the headline summary (Fig. 0, §5);** Figs. 1–3 are unchanged (earlier-recipe, marginalised baseline, labelled as such). Not done: replicate PAIRS as a second band in Fig. 1 and a 5-seed band in the length panel (per-κλ lengths exist only for the first pool and baseline classifier seed 1; matched ratios come from `kl_matched*.json`).
+8. **Refresh of the grant figure and salient plots: done** (grant figure and summary figure in §1, coverage-matched, profiled baseline); Figs. 2–3 are unchanged. Not done: the replicate PAIRS training as a second PAIRS curve in the grant figure.
 
 Summary impact: `FINDINGSSUMMARY.md` updated (2026-12-14): the old "about 2×" line is replaced by the matched, profiled-baseline numbers above plus the attribution.
