@@ -111,6 +111,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-kl-grid", type=int, default=31)
     p.add_argument("--chunk", type=int, default=10)
     p.add_argument("--scale", type=float, default=1.0, help="Multiply all set counts (smoke tests).")
+    p.add_argument("--nuis-config", type=Path, default=None, help="config.json whose nuisance section defines the toy/baseline nuisances")
     p.add_argument("--seed", type=int, default=321)
     p.add_argument("--reference", type=Path, default=None,
                    help="Pretrained ReferenceRatioEnsemble file (pairs_bbtautau/reference_ratio.py); if given, use its kl=1 scorer instead of training the legacy NominalClassifier.")
@@ -198,6 +199,8 @@ def main() -> None:
     device = resolve_device(args.device)
     cfg = PairsConfig.load_json(args.output_dir / "checkpoints" / "config.json")
     cfg.output_dir = args.output_dir
+    if args.nuis_config is not None:   # toys/baseline nuisances from another run (e.g. when the PAIRS model was trained with nuisances off)
+        cfg.nuisance = PairsConfig.load_json(args.nuis_config).nuisance
     out_dir = args.output_dir / "z0_map"
     out_dir.mkdir(parents=True, exist_ok=True)
     sig = cfg.nuisance.log_sigmas

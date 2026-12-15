@@ -739,6 +739,7 @@ def train_nominal_classifier(
     patience: int = 15,
     max_seconds: float | None = None,
     augment: bool = False,
+    val_size: int = 4096,
 ) -> NominalClassifier:
     """Train a nominal 50-50 HH (kl=1) vs background classifier at nominal nuisances.
 
@@ -747,7 +748,9 @@ def train_nominal_classifier(
 
     Each batch is half signal, half background (background split by nominal yields), so the logit
     estimates ln(p_s/p_b). AdamW + cosine LR, early stopping on ``val_split`` BCE after ``patience``
-    epochs without improvement, optional wall-clock cap ``max_seconds``. Returns the best-validation model.
+    epochs without improvement, optional wall-clock cap ``max_seconds``. Returns the best-validation model
+    (``model.train_info``: epochs run, best epoch, best validation BCE, optimiser steps, ``val_size``).
+    ``val_size`` is the number of events of the fixed validation batch (default 4096, evaluated in chunks).
     """
     train_src = EventSource(train_split, augment=augment, hh_k_factor=hh_k_factor)
     val_src = EventSource(val_split, featurizer=train_src.featurizer, hh_k_factor=hh_k_factor)
@@ -767,7 +770,9 @@ def train_nominal_classifier(
         y = torch.cat([torch.ones(half), torch.zeros(bs - half)], dim=0)
         return jf, jm, ef, y
 
-    val_batch = sample_50_50(val_src, 4096)
+    val_batch = sample_50_50(val_src, val_size)
+    best_epoch = 0
+    epochs_run = 0
     best_val = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs * batches_per_epoch, 1), eta_min=1e-5)
@@ -787,10 +792,16 @@ def train_nominal_classifier(
 
         model.eval()
         with torch.no_grad():
-            jf_v, jm_v, ef_v, y_v = [t.to(device) for t in val_batch]
-            vloss = float(F.binary_cross_entropy_with_logits(model(jf_v, jm_v, ef_v), y_v).item())
+            vloss = 0.0
+            nv = int(val_batch[3].shape[0])
+            for s0 in range(0, nv, 4096):
+                jf_v, jm_v, ef_v, y_v = [t[s0 : s0 + 4096].to(device) for t in val_batch]
+                vloss += float(F.binary_cross_entropy_with_logits(model(jf_v, jm_v, ef_v), y_v, reduction="sum").item())
+            vloss /= nv
+        epochs_run = ep + 1
         if vloss < best_val - 1e-5:
             best_val = vloss
+            best_epoch = ep + 1
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             no_improve = 0
         else:
@@ -801,6 +812,8 @@ def train_nominal_classifier(
             break
 
     model.load_state_dict(best_state)
+    model.train_info = {"epochs_run": epochs_run, "best_epoch": best_epoch, "best_val_bce": best_val,
+                        "steps": epochs_run * batches_per_epoch, "val_size": val_size, "batch_size": batch_size}
     return model
 
 

@@ -122,6 +122,7 @@ class ModelConfig:
     flow_num_bins: int = 10
     flow_tail_bound: float = 3.5
     context_hidden_dim: int = 64
+    theta_dims: int = 2  # 2: flow over (mu, kappa_lambda); 1: mu only (kappa_lambda not a parameter; ablation)
 
 
 @dataclass

@@ -111,6 +111,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=Path, default=DEFAULT_INFERENCE_DIR / "outputs", help="Run directory for checkpoints, stage2_cache, metrics.json and figs.")
     p.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto", help="Torch device.")
     p.add_argument("--seed", type=int, default=123, help="Global RNG seed.")
+    p.add_argument("--config-json", type=Path, default=None,
+                   help="Start from a saved config.json (e.g. outputs/mu15_lr3/checkpoints/config.json) instead of the other "
+                        "flags; only --seed, --split-seed, --device and --output-dir are then applied on top (replicates).")
+    p.add_argument("--split-seed", type=int, default=None, help="With --config-json: override data.split_seed (MC pool split).")
+    p.add_argument("--override", action="append", default=[], metavar="SECTION.FIELD=JSON",
+                   help="With --config-json: set a config field, e.g. prior.kl_min=0.99 or nuisance.mode='\"stat_only\"' (repeatable; ablations).")
 
     # Physics & Prior bounds
     p.add_argument("--lumi", type=float, default=100_000.0, help="Integrated luminosity in pb^-1.")
@@ -246,6 +252,22 @@ def parse_args() -> argparse.Namespace:
 
 
 def build_config(args: argparse.Namespace) -> PairsConfig:
+    if args.config_json is not None:
+        cfg = PairsConfig.load_json(args.config_json)
+        cfg.train.seed = args.seed
+        cfg.train.device = args.device
+        cfg.output_dir = args.output_dir
+        if args.split_seed is not None:
+            cfg.data.split_seed = args.split_seed
+        for item in args.override:
+            key, val = item.split("=", 1)
+            sec, fld = key.split(".", 1)
+            target = getattr(cfg, sec)
+            if not hasattr(target, fld):
+                raise SystemExit(f"--override: unknown field {key}")
+            setattr(target, fld, json.loads(val))
+        cfg.validate()
+        return cfg
     s1_mu_max = None if args.stage1_mu_max <= 0 else float(args.stage1_mu_max)
     cfg = PairsConfig(
         prior=PriorConfig(
@@ -498,7 +520,7 @@ def main() -> None:
         plot_loss_curves(hist_s1, hist_s3, prior.prior_nll, fig_dir)
         plot_predicted_vs_true(eval_res, cfg.prior, fig_dir)
         plot_calibration_acauc(eval_res, fig_dir)
-        if bench_agg is not None:
+        if bench_agg is not None and cfg.model.theta_dims == 2:
             plot_posterior_contours(model, bench_agg, cfg.prior, device, fig_dir)
         print(f"Saved diagnostic plots to {fig_dir}")
 

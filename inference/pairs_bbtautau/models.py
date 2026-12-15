@@ -418,6 +418,84 @@ class ConditionalSplineFlow2D(nn.Module):
         return x
 
 
+class RationalQuadraticTransform1D(nn.Module):
+    """1D rational-quadratic spline whose parameters come from a residual MLP of the context only."""
+
+    def __init__(self, context_dim: int, hidden_dim: int, num_blocks: int, num_bins: int, tail_bound: float,
+                 free_boundary_derivatives: bool = False) -> None:
+        super().__init__()
+        self.num_bins = num_bins
+        self.tail_bound = tail_bound
+        out_dim = 3 * num_bins + 1 if free_boundary_derivatives else 3 * num_bins - 1
+        self.in_proj = nn.Sequential(nn.Linear(context_dim, hidden_dim), nn.SiLU())
+        self.blocks = nn.ModuleList([ResidualMLPBlock(hidden_dim) for _ in range(num_blocks)])
+        self.out_proj = nn.Linear(hidden_dim, out_dim)
+        nn.init.normal_(self.out_proj.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def _transform(self, x: torch.Tensor, context: torch.Tensor, inverse: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.in_proj(context)
+        for blk in self.blocks:
+            h = blk(h)
+        raw = self.out_proj(F.silu(h))
+        k = self.num_bins
+        return _rational_quadratic_spline(x, raw[..., :k], raw[..., k : 2 * k], raw[..., 2 * k :],
+                                          inverse=inverse, tail_bound=self.tail_bound)
+
+
+class ConditionalSplineFlow1D(nn.Module):
+    """1D conditional flow over a scalar (mu only): ``theta_dims = 1`` ablation (no kappa_lambda in theta).
+
+    Same interface as ``ConditionalSplineFlow2D`` with theta_std of shape (..., 1).
+    """
+
+    def __init__(self, cond_in_dim: int, cfg: ModelConfig, uniform_base: bool = False) -> None:
+        super().__init__()
+        self.uniform_base = bool(uniform_base)
+        tail_bound = 1.0 if self.uniform_base else cfg.flow_tail_bound
+        self.context_net = nn.Sequential(
+            nn.Linear(cond_in_dim, cfg.context_hidden_dim), nn.SiLU(),
+            nn.Linear(cfg.context_hidden_dim, cfg.context_hidden_dim), nn.SiLU(),
+        )
+        self.transforms = nn.ModuleList([
+            RationalQuadraticTransform1D(cfg.context_hidden_dim, cfg.flow_hidden_dim, cfg.flow_num_blocks,
+                                         cfg.flow_num_bins, tail_bound, free_boundary_derivatives=self.uniform_base)
+            for _ in range(cfg.flow_num_transforms)
+        ])
+
+    def log_prob(self, theta_std: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        ctx = self.context_net(cond)
+        z = theta_std[..., 0]
+        total = torch.zeros_like(z)
+        for t in self.transforms:
+            z, ld = t._transform(z, ctx, inverse=False)
+            total = total + ld
+        if self.uniform_base:
+            base = torch.where((z.abs() <= 1.0 + 1e-5), torch.full_like(total, -math.log(2.0)), torch.full_like(total, -1e6))
+        else:
+            base = -0.5 * (z.pow(2) + math.log(2.0 * math.pi))
+        return base + total
+
+    @torch.no_grad()
+    def sample(self, num_samples: int, cond: torch.Tensor) -> torch.Tensor:
+        b = cond.shape[0]
+        ctx = self.context_net(cond).unsqueeze(1).expand(b, num_samples, -1)
+        if self.uniform_base:
+            x = torch.rand(b, num_samples, dtype=cond.dtype, device=cond.device) * 2.0 - 1.0
+        else:
+            x = torch.randn(b, num_samples, dtype=cond.dtype, device=cond.device)
+        for t in reversed(self.transforms):
+            x, _ = t._transform(x, ctx, inverse=True)
+        return x.unsqueeze(-1)
+
+
+def make_flow_head(cond_in_dim: int, cfg: ModelConfig, uniform_base: bool = False) -> nn.Module:
+    """Flow head for ``cfg.theta_dims`` (2: mu and kappa_lambda; 1: mu only)."""
+    if cfg.theta_dims == 1:
+        return ConditionalSplineFlow1D(cond_in_dim, cfg, uniform_base=uniform_base)
+    return ConditionalSplineFlow2D(cond_in_dim, cfg, uniform_base=uniform_base)
+
+
 class PairsModel(nn.Module):
     """Complete PAIRS model combining per-event embedder, mean-pool aggregator, and NF head."""
 
@@ -435,11 +513,11 @@ class PairsModel(nn.Module):
         self.evt_feat_dim = evt_feat_dim
 
         self.embedder = PerEventEmbedder(jet_feat_dim, evt_feat_dim, cfg)
-        self.flow_head = ConditionalSplineFlow2D(cond_in_dim=cfg.embed_dim + 1, cfg=cfg)
+        self.flow_head = make_flow_head(cfg.embed_dim + 1, cfg)
 
         self.register_buffer("theta_mean", theta_mean.clone().float())
         self.register_buffer("theta_std", theta_std.clone().float())
-        log_std_sum = torch.log(theta_std.float()).sum()
+        log_std_sum = torch.log(theta_std.float()[: cfg.theta_dims]).sum()
         self.register_buffer("log_theta_std_sum", log_std_sum)
 
         # Conditioning standardization stats (identity for Stage 1; fitted for Stage 3)
@@ -457,11 +535,7 @@ class PairsModel(nn.Module):
     def reset_flow_head(self, uniform_base: bool = False) -> None:
         """Re-initialize the conditional normalizing flow head (used before Stage 3)."""
         device = self.theta_mean.device
-        self.flow_head = ConditionalSplineFlow2D(
-            cond_in_dim=self.cfg.embed_dim + 1,
-            cfg=self.cfg,
-            uniform_base=uniform_base,
-        ).to(device)
+        self.flow_head = make_flow_head(self.cfg.embed_dim + 1, self.cfg, uniform_base=uniform_base).to(device)
 
     def set_theta_stats(
         self,
@@ -477,7 +551,7 @@ class PairsModel(nn.Module):
         self.mu_bounds[1] = float(mu_max)
         self.theta_mean.copy_(theta_mean.to(self.theta_mean.device).float())
         self.theta_std.copy_(theta_std.to(self.theta_std.device).float())
-        self.log_theta_std_sum.copy_(torch.log(self.theta_std).sum())
+        self.log_theta_std_sum.copy_(torch.log(self.theta_std[: self.cfg.theta_dims]).sum())
 
     def configure_stage1(self, n_max: float = 2.0) -> None:
         """Stage 1 conditioning: N_enc = N / n_max, identity T_bar / log N standardisation."""
@@ -554,8 +628,12 @@ class PairsModel(nn.Module):
             u = ((theta_phys[..., 0] - self.mu_bounds[0]) / w).clamp(1e-4, 1.0 - 1e-4)
             y0 = torch.log(u) - torch.log1p(-u)
             z0 = (y0 - self.theta_mean[0]) / self.theta_std[0]
+            if self.cfg.theta_dims == 1:
+                return z0.unsqueeze(-1)
             z1 = (theta_phys[..., 1] - self.theta_mean[1]) / self.theta_std[1]
             return torch.stack([z0, z1], dim=-1)
+        if self.cfg.theta_dims == 1:
+            return ((theta_phys[..., 0] - self.theta_mean[0]) / self.theta_std[0]).unsqueeze(-1)
         return (theta_phys - self.theta_mean) / self.theta_std
 
     def unstandardize_theta(self, theta_std: torch.Tensor) -> torch.Tensor:
@@ -564,8 +642,12 @@ class PairsModel(nn.Module):
             w = (self.mu_bounds[1] - self.mu_bounds[0]).clamp(min=1e-6)
             y0 = theta_std[..., 0] * self.theta_std[0] + self.theta_mean[0]
             mu = self.mu_bounds[0] + w * torch.sigmoid(y0)
-            kl = theta_std[..., 1] * self.theta_std[1] + self.theta_mean[1]
+            kl = (theta_std[..., 1] * self.theta_std[1] + self.theta_mean[1]) if self.cfg.theta_dims == 2 \
+                else torch.full_like(mu, 0.0) + self.theta_mean[1]
             return torch.stack([mu, kl], dim=-1)
+        if self.cfg.theta_dims == 1:
+            mu = theta_std[..., 0] * self.theta_std[0] + self.theta_mean[0]
+            return torch.stack([mu, torch.zeros_like(mu) + self.theta_mean[1]], dim=-1)
         return theta_std * self.theta_std + self.theta_mean
 
     def log_prob_from_aggregates(
